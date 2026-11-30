@@ -524,7 +524,13 @@ export default function CourseDetail() {
                 ) : null}
                 {playback.needsTranscode && sourceChoice && !castBurnUrl && !mediaFailed && (
                   <div className="play-source-hint">
-                    <span>{sourceChoice === "raw" ? "原码播放：由播放端解码，不占服务器 CPU" : "服务端转码：兼容性最好，占用服务器 CPU"}</span>
+                    <span>
+                      {sourceChoice === "raw"
+                        ? "原码播放：由播放端解码，不占服务器 CPU"
+                        : playback.videoCopy
+                          ? "原画直通：保留原始分辨率与 HDR，仅转换音频"
+                          : "服务端转码：兼容性最好，占用服务器 CPU"}
+                    </span>
                     <button
                       type="button"
                       className="cast-burn-exit"
@@ -920,7 +926,11 @@ export default function CourseDetail() {
             <button type="button" className="source-option primary" onClick={() => decideSource("server")}>
               <Server size={19} />
               <strong>服务端转码</strong>
-              <span>由 NAS 实时转码后播放，兼容性最好；占用服务器 CPU，起播稍慢，拖动进度条时会边转边播。</span>
+              <span>
+                {playback.choose.video_copy
+                  ? "源画面直通：保留原始分辨率与 HDR，只把不兼容的音轨转成 AAC；几乎不占 CPU，画质与原码播放一致。"
+                  : "由 NAS 实时转码后播放，兼容性最好；占用服务器 CPU，起播稍慢，拖动进度条时会边转边播。"}
+              </span>
             </button>
             <button type="button" className="source-option" onClick={() => decideSource("raw")}>
               <MonitorPlay size={19} />

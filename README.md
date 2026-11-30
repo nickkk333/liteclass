@@ -179,6 +179,7 @@ release/            打包产物（.fpk，已加入 .gitignore）
 - fpk 安装包已内置 Linux x64 静态 `ffmpeg` 与 `ffprobe`（位于 `runtime/bin`），无需在 NAS 上另装；也可以用 `LITECLASS_FFMPEG`、`LITECLASS_FFPROBE` 指定其他版本。只有两者都找不到时才会降级为原始流。
 - 打开章节时先请求 `/api/media/status/:id`：浏览器原生可播 → `direct`；有视频且能用关键帧切片 → `hls`（前端按需加载 `hls.js`）；纯音频 / 无 ffprobe → 后台 `remux` 成 MP4，就绪后自动重载；远程来源或设置关闭转码 → `raw`。HLS 分片未就绪返回 `503`，前端每 2 秒重试；播放失败自动 `hls=0` 回退。
 - 需要服务端处理的视频会先问一次「服务端转码 / 原码播放（播放端解码）」：问询用 `/api/media/status/:id?probe=1`，只判定格式、不启动转码任务；选「原码播放」时走 `/api/stream/:id?raw=1` 直连原始文件（跳过 remux 缓存），不占服务器 CPU、可立即拖动，播放端不支持该编码时会在画面内提示一键改用服务端转码。选择按课程记在 `sessionStorage`，播放器右上角可随时切换。两种方式都用 `/api/subtitles/*` 生成的字幕，画在画面里，不受播放方式影响。
+- **源画质直通**：前端会把浏览器实际能解码的视频编码（目前支持 `h264` / `hevc`）通过 `?codecs=h264,hevc` 告诉服务端；命中时 HLS 分片与 remux MP4 都直接复用源视频轨（`-c:v copy`），保留 4K / HDR10 与原始码率，只把 E-AC3 / DTS 等不兼容音轨转成 AAC。这样「服务端播放」的画面与「原码播放」一致，且几乎不占 CPU。只有客户端不支持 HEVC 时，才回退到由 `LITECLASS_TRANSCODE_HEIGHT` / `_CRF` / `_PRESET` 控制的 H.264 转码。
 - 缓存按「路径 + 大小 + 修改时间」隔离，源文件变化即失效；HLS 索引与分片、remux MP4 都在 `data/cache`，由 `LITECLASS_CACHE_LIMIT_GB` 控制容量。
 
 ### 系统投屏（AirPlay / Cast / Miracast）

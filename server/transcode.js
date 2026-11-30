@@ -10,8 +10,8 @@ import { setting } from "./db.js";
 import { convertSubtitleToVTT, subtitleText, vttToSRT } from "./subtitles.js";
 import {
   probe, browserPlayable, ffmpegRun, ffmpegProcess, ffmpegAvailable, binaries,
-  remuxArgs, segmentArgs, streamArgs, keyframeProbeArgs, castPlan, hardsubStreamArgs,
-  HLS_SEGMENT_SECONDS, CACHE_DIR, CACHE_LIMIT_GB, HLS_VIDEO_CODECS,
+  remuxArgs, segmentArgs, streamArgs, keyframeProbeArgs, parseKeyframes, castPlan, hardsubStreamArgs,
+  HLS_SEGMENT_SECONDS, CACHE_DIR, CACHE_LIMIT_GB, HLS_COPY_VIDEO_CODECS,
 } from "./ffmpeg.js";
 
 // 与 OfflineU 的 transcode.go / hls.go / cache.go 对应：
@@ -35,13 +35,26 @@ function runJob(key, fn) {
 
 const sha = (text) => crypto.createHash("sha1").update(text).digest("hex");
 const cacheKey = (target, stat) => sha(`${path.resolve(target.path)}|${stat.size}|${stat.mtimeMs}`);
-const browserFile = (key) => path.join(BROWSER_DIR, `${key}.mp4`);
+// 同一个源文件可能同时存在「源视频直通（copy）」与「H.264 转码（enc）」两套缓存，
+// 文件名 / 目录都必须带上模式，否则支持 HEVC 的客户端与不支持的客户端会互相踩缓存。
+const browserFile = (key, copyVideo = false) => path.join(BROWSER_DIR, `${key}${copyVideo ? "-copy" : ""}.mp4`);
 // 分片格式版本：改动 segmentArgs（时间戳/切片方式）后必须 +1，
 // 让旧格式的 index.json 与已缓存分片全部失效（目录带版本号）。
-const HLS_INDEX_VERSION = 3;
-const hlsDir = (key) => path.join(HLS_DIR, `${key}-v${HLS_INDEX_VERSION}`);
-const indexFile = (key) => path.join(hlsDir(key), "index.json");
-const segmentFile = (key, i) => path.join(hlsDir(key), `seg_${String(i).padStart(5, "0")}.ts`);
+const HLS_INDEX_VERSION = 6;
+const hlsMode = (copyVideo) => (copyVideo ? "copy" : "enc");
+const hlsDir = (key, copyVideo = false) => path.join(HLS_DIR, `${key}-v${HLS_INDEX_VERSION}-${hlsMode(copyVideo)}`);
+const indexFile = (key, copyVideo = false) => path.join(hlsDir(key, copyVideo), "index.json");
+const segmentFile = (key, i, copyVideo = false) => path.join(hlsDir(key, copyVideo), `seg_${String(i).padStart(5, "0")}.ts`);
+
+/** 客户端通过 ?codecs=h264,hevc 声明能解码的视频编码；缺省只信任 H.264。 */
+export function clientVideoCodecs(value) {
+  const out = new Set(["h264"]);
+  for (const part of String(value || "").split(",")) {
+    const codec = part.trim().toLowerCase();
+    if (HLS_COPY_VIDEO_CODECS.has(codec)) out.add(codec);
+  }
+  return out;
+}
 
 async function atomicWrite(file, data) {
   await fsp.mkdir(path.dirname(file), { recursive: true });
@@ -50,10 +63,11 @@ async function atomicWrite(file, data) {
   await fsp.rename(tmp, file);
 }
 
-async function indexFor(key, stat) {
+async function indexFor(key, stat, copyVideo = false) {
   try {
-    const idx = JSON.parse(await fsp.readFile(indexFile(key), "utf8"));
-    if (idx.version === HLS_INDEX_VERSION && idx.size === stat.size && idx.mtime === stat.mtimeMs && Array.isArray(idx.segments) && idx.segments.length) return idx;
+    const idx = JSON.parse(await fsp.readFile(indexFile(key, copyVideo), "utf8"));
+    if (idx.version === HLS_INDEX_VERSION && idx.size === stat.size && idx.mtime === stat.mtimeMs
+      && !!idx.copy_video === !!copyVideo && Array.isArray(idx.segments) && idx.segments.length) return idx;
   } catch {}
   return null;
 }
@@ -66,16 +80,15 @@ function fixedGrid(duration) {
   return out.filter((s) => s.duration > 0.01);
 }
 
-async function buildIndex(target, stat, facts, key) {
-  const copyVideo = !!facts.video && HLS_VIDEO_CODECS.has(facts.video.codec);
+async function buildIndex(target, stat, facts, key, copyVideo) {
   let segments;
   if (copyVideo) {
     const { ffprobe } = binaries();
     if (!ffprobe) throw new Error("缺少 ffprobe，无法建立关键帧索引");
     const { stdout } = await execFileAsync(ffprobe, keyframeProbeArgs(target.path),
-      { timeout: 10 * 60 * 1000, maxBuffer: 8 * 1024 * 1024, windowsHide: true });
-    const frames = [...new Set(stdout.split(/\r?\n/).map((s) => Number(s.trim()))
-      .filter((t) => Number.isFinite(t) && t > 0))].sort((a, b) => a - b);
+      { timeout: 10 * 60 * 1000, maxBuffer: 32 * 1024 * 1024, windowsHide: true });
+    const frames = parseKeyframes(stdout).filter((t) => t > 0.001);
+    if (!frames.length) throw new Error("未找到关键帧，无法按关键帧切片");
     segments = [];
     let start = 0;
     for (const t of frames) {
@@ -91,25 +104,25 @@ async function buildIndex(target, stat, facts, key) {
   } else {
     segments = fixedGrid(facts.duration);
   }
-  await atomicWrite(indexFile(key), JSON.stringify({
+  await atomicWrite(indexFile(key, copyVideo), JSON.stringify({
     version: HLS_INDEX_VERSION, size: stat.size, mtime: stat.mtimeMs, duration: facts.duration,
-    copy_video: copyVideo, segments,
+    copy_video: copyVideo, video_codec: facts.video?.codec || "", segments,
   }));
 }
 
-function remuxReady(target, stat, key) {
+function remuxReady(target, stat, key, copyVideo = false) {
   try {
-    const file = browserFile(key);
+    const file = browserFile(key, copyVideo);
     const st = fs.statSync(file);
     return st.size > 0 && st.mtimeMs >= stat.mtimeMs;
   } catch { return false; }
 }
 
-async function buildRemux(target, facts, key) {
-  const output = browserFile(key);
+async function buildRemux(target, facts, key, copyVideo = false) {
+  const output = browserFile(key, copyVideo);
   const tmp = `${output}.tmp`;
   await fsp.mkdir(BROWSER_DIR, { recursive: true });
-  await ffmpegRun(remuxArgs(target.path, facts, tmp), 4 * 60 * 60 * 1000);
+  await ffmpegRun(remuxArgs(target.path, facts, tmp, { copyVideo }), 4 * 60 * 60 * 1000);
   await fsp.rename(tmp, output);
   trimCache();
 }
@@ -144,9 +157,13 @@ async function trimCache() {
 
 const canStreamHLS = (facts) => !!facts?.video && facts.duration > 0 && !!binaries().ffprobe;
 
-/** /api/media/status：direct / hls / remux / raw。start=false 只判定，不启动后台任务。 */
-export async function mediaStatus(target, { materialId, token = "", hls = true, start = true } = {}) {
-  const base = { mode: "raw", ready: true, preparing: false, hls_ready: false, needs_reencode: false };
+/**
+ * /api/media/status：direct / hls / remux / raw。start=false 只判定，不启动后台任务。
+ * codecs 是客户端声明的可解码视频编码（h264,hevc…）：命中时 HLS / remux 直接复用
+ * 源视频轨，保留 4K / HDR，只转音频，画质与「原码播放」一致。
+ */
+export async function mediaStatus(target, { materialId, token = "", hls = true, start = true, codecs = "" } = {}) {
+  const base = { mode: "raw", ready: true, preparing: false, hls_ready: false, needs_reencode: false, video_copy: false };
   if (!target || target.remote) return { ...base, remote: !!target?.remote };
 
   // 原生可播的文件始终直连，不受转码开关影响。
@@ -165,65 +182,74 @@ export async function mediaStatus(target, { materialId, token = "", hls = true, 
   if (!facts) return base;
 
   const key = cacheKey(target, stat);
-  const needsReencode = !!facts.video && !HLS_VIDEO_CODECS.has(facts.video.codec);
-  const common = { size: stat.size, duration: facts.duration, video_codec: facts.video?.codec || "", audio_codec: facts.audio?.codec || "", needs_reencode: needsReencode };
+  const clientCodecs = clientVideoCodecs(codecs);
+  const videoCopy = !!facts.video && HLS_COPY_VIDEO_CODECS.has(facts.video.codec) && clientCodecs.has(facts.video.codec);
+  const needsReencode = !!facts.video && !videoCopy;
+  const common = {
+    size: stat.size, duration: facts.duration, video_codec: facts.video?.codec || "",
+    audio_codec: facts.audio?.codec || "", needs_reencode: needsReencode, video_copy: videoCopy,
+  };
+  const copyQuery = videoCopy ? "&copy=1" : "";
 
   if (hls && canStreamHLS(facts)) {
-    const idx = await indexFor(key, stat);
-    const jobKey = `hls-index:${key}`;
-    if (!idx && start && !jobs.has(jobKey)) runJob(jobKey, () => buildIndex(target, stat, facts, key)).catch(() => {});
+    const idx = await indexFor(key, stat, videoCopy);
+    const jobKey = `hls-index:${key}:${hlsMode(videoCopy)}`;
+    if (!idx && start && !jobs.has(jobKey)) runJob(jobKey, () => buildIndex(target, stat, facts, key, videoCopy)).catch(() => {});
     return {
       ...base, ...common, mode: "hls", hls_ready: !!idx,
-      hls_url: `/api/hls/playlist.m3u8?id=${materialId}&token=${encodeURIComponent(token)}`,
+      hls_url: `/api/hls/playlist.m3u8?id=${materialId}&token=${encodeURIComponent(token)}${copyQuery}`,
       error: failures.get(jobKey) || "",
     };
   }
 
-  const ready = remuxReady(target, stat, key);
-  const jobKey = `remux:${key}`;
-  if (!ready && start && !jobs.has(jobKey)) runJob(jobKey, () => buildRemux(target, facts, key)).catch(() => {});
+  const ready = remuxReady(target, stat, key, videoCopy);
+  const jobKey = `remux:${key}:${hlsMode(videoCopy)}`;
+  if (!ready && start && !jobs.has(jobKey)) runJob(jobKey, () => buildRemux(target, facts, key, videoCopy)).catch(() => {});
   const error = failures.get(jobKey) || "";
   return { ...base, ...common, mode: "remux", ready, preparing: !ready && !error, error };
 }
 
 /** VOD 播放列表；索引未就绪返回 null（路由回 503）。 */
-export async function hlsPlaylist(target, materialId, token = "") {
+export async function hlsPlaylist(target, materialId, token = "", copyVideo = false) {
   const stat = await fileStat(target);
   const key = cacheKey(target, stat);
-  const idx = await indexFor(key, stat);
+  const idx = await indexFor(key, stat, copyVideo);
   if (!idx) return null;
   const maxDuration = Math.max(...idx.segments.map((s) => s.duration));
   const lines = [
-    "#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-PLAYLIST-TYPE:VOD", "#EXT-X-MEDIA-SEQUENCE:0",
+    "#EXTM3U",
+    // 只有「HEVC 源视频直通」需要 HLS v7；转码输出 H.264 时保持 v3 兼容老设备。
+    `#EXT-X-VERSION:${idx.copy_video && idx.video_codec === "hevc" ? "7" : "3"}`,
+    "#EXT-X-PLAYLIST-TYPE:VOD", "#EXT-X-MEDIA-SEQUENCE:0",
     "#EXT-X-INDEPENDENT-SEGMENTS",
     `#EXT-X-TARGETDURATION:${Math.ceil(maxDuration)}`,
   ];
   idx.segments.forEach((segment, i) => {
     lines.push(`#EXTINF:${Number(segment.duration).toFixed(3)},`);
-    lines.push(`/api/hls/segment?id=${materialId}&i=${i}&token=${encodeURIComponent(token)}`);
+    lines.push(`/api/hls/segment?id=${materialId}&i=${i}&token=${encodeURIComponent(token)}${copyVideo ? "&copy=1" : ""}`);
   });
   lines.push("#EXT-X-ENDLIST", "");
   return lines.join("\n");
 }
 
 /** 返回 {status, stream, size}；status: ready / pending / error。 */
-export async function hlsSegment(target, index) {
+export async function hlsSegment(target, index, copyVideo = false) {
   const stat = await fileStat(target);
   const key = cacheKey(target, stat);
-  const idx = await indexFor(key, stat);
+  const idx = await indexFor(key, stat, copyVideo);
   if (!idx) return { status: "pending" };
   const segment = idx.segments[index];
   if (!segment) return { status: "error", message: "分片序号越界" };
-  const file = segmentFile(key, index);
+  const file = segmentFile(key, index, copyVideo);
   if (!fs.existsSync(file)) {
-    const jobKey = `hls-segment:${key}:${index}`;
+    const jobKey = `hls-segment:${key}:${hlsMode(copyVideo)}:${index}`;
     if (jobs.has(jobKey)) return { status: "pending" };
     const facts = await probe(target.path);
     try {
       await runJob(jobKey, async () => {
         const tmp = `${file}.tmp`;
-        await fsp.mkdir(hlsDir(key), { recursive: true });
-        await ffmpegRun(segmentArgs(target.path, facts, segment, tmp), 5 * 60 * 1000);
+        await fsp.mkdir(hlsDir(key, copyVideo), { recursive: true });
+        await ffmpegRun(segmentArgs(target.path, facts, segment, tmp, { copyVideo }), 5 * 60 * 1000);
         await fsp.rename(tmp, file);
         trimCache();
       });
@@ -252,8 +278,12 @@ export async function serveBrowser(target, req, res) {
   if (facts && browserPlayable(facts)) return false;
   const stat = await fileStat(target);
   const key = cacheKey(target, stat);
-  if (!remuxReady(target, stat, key)) return false;
-  const cache = { remote: false, path: browserFile(key) };
+  // 只有客户端明确声明能解码源编码时才用「源视频直通」缓存；
+  // 投屏 / 老客户端不带 codecs，继续走 H.264 兼容缓存。
+  const copyVideo = !!facts?.video && HLS_COPY_VIDEO_CODECS.has(facts.video.codec)
+    && clientVideoCodecs(req.query.codecs).has(facts.video.codec);
+  if (!remuxReady(target, stat, key, copyVideo)) return false;
+  const cache = { remote: false, path: browserFile(key, copyVideo) };
   const total = (await fileStat(cache)).size;
   const range = parseRange(req, total);
   const opened = await openRange(cache, range?.start ?? 0, range?.end ?? Infinity);

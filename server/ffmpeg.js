@@ -216,6 +216,9 @@ export function browserPlayable(facts) {
 
 // HLS 逐流 copy 白名单（与 OfflineU hls.go 一致）
 export const HLS_VIDEO_CODECS = new Set(["h264"]);
+// 浏览器声明支持时，HLS 可以直接复用源视频轨：HEVC 保留原始分辨率 / HDR，
+// 只把 E-AC3 / DTS 等音轨转成 AAC，画质与「原码播放」一致且几乎不占 CPU。
+export const HLS_COPY_VIDEO_CODECS = new Set(["h264", "hevc"]);
 // 浏览器 MSE / <video> 只稳定支持 AAC 与 MP3；AC3/EAC3/FLAC 必须重编码，否则会出现「有画面没声音」。
 export const HLS_AUDIO_CODECS = new Set(["aac", "mp3"]);
 export const BROWSER_VIDEO_CODECS = new Set(["h264"]);
@@ -262,9 +265,13 @@ export function formatClock(seconds) {
   return `${String(Math.floor(s / 3600)).padStart(2, "0")}:${String(Math.floor((s % 3600) / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
 }
 
-/** 后台把整个文件重新封装 / 转码成浏览器可播的 MP4。 */
-export function remuxArgs(file, facts, output) {
+/**
+ * 后台把整个文件重新封装 / 转码成浏览器可播的 MP4。
+ * copyVideo=true 时直接复用源视频轨（客户端声明能解码 HEVC 时用），只转音频。
+ */
+export function remuxArgs(file, facts, output, { copyVideo: copyVideoOverride } = {}) {
   const args = [...commonInput(file), "-y"];
+  const copy = facts?.video ? (copyVideoOverride ?? copyVideo(facts, BROWSER_VIDEO_CODECS)) : false;
   if (!facts) {
     // 探测失败但 ffmpeg 可用：按「有视频+音频」尽量重编码，可选 map 兼容纯音频文件。
     args.push("-map", "0:v:0?", "-map", "0:a:0?",
@@ -272,7 +279,11 @@ export function remuxArgs(file, facts, output) {
   } else if (!facts.video) {
     args.push(...(copyAudio(facts, BROWSER_AUDIO_CODECS) ? ["-c:a", "copy"] : audioEncodeArgs()));
   } else {
-    args.push(...(copyVideo(facts, BROWSER_VIDEO_CODECS) ? ["-c:v", "copy"] : videoEncodeArgs(facts)));
+    if (copy) {
+      args.push("-c:v", "copy");
+      // Safari / Apple 平台只认 hvc1 标签；HEVC 直通时补上，避免能解码却打不开。
+      if (facts.video.codec === "hevc") args.push("-tag:v", "hvc1");
+    } else args.push(...videoEncodeArgs(facts));
     if (facts.audio) {
       if (copyAudio(facts, BROWSER_AUDIO_CODECS)) {
         args.push("-c:a", "copy");
@@ -308,18 +319,21 @@ const SEGMENT_SEEK_MARGIN = 0.5;
  *    `-avoid_negative_ts make_zero` 会二次平移时间戳，音画错位，必须改成 disabled。
  * 5. 首片（start=0）不能用上面的 seek：文件开头的关键帧本身 DTS 就是负/缺失，
  *    加了 seek 反而丢掉前 2 秒，所以首片直接从头解，用 make_zero 归零即可。 */
-export function segmentArgs(file, facts, segment, output) {
+export function segmentArgs(file, facts, segment, output, { copyVideo: copyVideoOverride } = {}) {
   const start = Math.max(0, Number(segment.start) || 0);
   const duration = Math.max(0.05, Number(segment.duration) || 0);
+  // copyVideoOverride 由 HLS 索引决定：同一个文件可能同时存在「源视频直通」与
+  // 「H.264 转码」两套分片，不能再用全局编码白名单推断。
+  const copy = facts?.video ? (copyVideoOverride ?? copyVideo(facts)) : false;
   const args = ["-hide_banner", "-loglevel", "error", "-nostdin"];
   let seek = 0;
   let margin = 0;
   if (start > 0.001) {
     seek = start;
-    if (copyVideo(facts)) {
-      margin = Math.min(SEGMENT_SEEK_MARGIN, Math.max(0.1, duration / 4));
-      seek = Math.max(0, start - margin);
-    }
+    // 流复制只能从关键帧起播：先退到关键帧之前的簇，再用输出侧 `-ss 0`
+    // 丢掉起点之前的帧（第一个保留帧正好是目标关键帧）；转码模式同理。
+    margin = Math.min(SEGMENT_SEEK_MARGIN, Math.max(0.1, duration / 4));
+    seek = Math.max(0, start - margin);
     args.push("-ss", formatOffset(seek));
   }
   args.push("-i", file, "-sn", "-dn", "-map_metadata", "-1", "-map", "0:v:0?", "-map", "0:a:0?");
@@ -332,7 +346,7 @@ export function segmentArgs(file, facts, segment, output) {
   // atrim 需要编码，所以有留量时音轨统一转 AAC（HLS 只用于视频，代价可以忽略）。
   const reencodeAudio = margin > 0 || !copyAudio(facts);
   if (facts?.video) {
-    args.push(...(copyVideo(facts) ? ["-c:v", "copy"] : videoEncodeArgs(facts)));
+    args.push(...(copy ? ["-c:v", "copy"] : videoEncodeArgs(facts)));
     if (facts.audio) {
       args.push(...(reencodeAudio ? audioEncodeArgs() : ["-c:a", "copy"]));
       if (margin > 0) args.push("-af", `atrim=start=${formatOffset(margin)},aresample=async=1`);
@@ -403,9 +417,25 @@ export function streamArgs(file, facts, start, ext) {
   return { args, mime: facts?.video ? "video/mp2t" : (facts?.audio?.codec === "mp3" ? "audio/mpeg" : "audio/aac"), ext };
 }
 
+// 按「关键帧」切片时必须精确知道关键帧时间点。
+// 不能用 -show_frames / -skip_frame nokey：HEVC 的帧级 key_frame 标记需要解码才可靠，
+// 不解码时常常一个关键帧都报不出来（结果退化成整段一个分片）。改用 packet 级 flags，
+// 容器里的 K 标记既准确又不需要解码。
 export function keyframeProbeArgs(file) {
-  return ["-v", "quiet", "-select_streams", "v:0", "-skip_frame", "nokey",
-    "-show_frames", "-show_entries", "frame=pts_time", "-of", "csv=p=0", file];
+  return ["-v", "quiet", "-select_streams", "v:0", "-show_packets",
+    "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0", file];
+}
+
+/** 从 ffprobe 的 `pts,flags` CSV 中取出关键帧时间点（秒，升序去重）。 */
+export function parseKeyframes(stdout) {
+  const times = [];
+  for (const line of String(stdout || "").split(/\r?\n/)) {
+    const [pts, flags = ""] = line.split(",");
+    if (!flags.includes("K")) continue;
+    const t = Number(pts);
+    if (Number.isFinite(t) && t >= 0) times.push(t);
+  }
+  return [...new Set(times)].sort((a, b) => a - b);
 }
 
 /** 启动一次 ffmpeg，返回 child 与完成 Promise；流媒体场景可直接消费 stdout。 */
