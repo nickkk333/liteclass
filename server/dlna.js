@@ -346,6 +346,9 @@ function saveProgress(s, position, completed) {
   s.lastSaved = pos;
 }
 
+const CAST_MODES = new Set(["sequence", "loop", "single"]);
+const normalizeCastMode = (value) => (CAST_MODES.has(String(value)) ? String(value) : "sequence");
+
 function nextPlayable(courseId, materialId) {
   const materials = all("SELECT * FROM materials WHERE course_id = ? ORDER BY sort_order ASC, id ASC", courseId);
   const index = materials.findIndex((m) => m.id === materialId);
@@ -369,6 +372,7 @@ export function sessionView() {
     converted: session.converted,
     burned: !!session.burned,
     subtitle: session.subtitle || "auto",
+    mode: session.mode || "sequence",
     reported: session.reported,
     next_title: next?.title || "",
     next_material_id: next?.id || null,
@@ -403,6 +407,32 @@ async function startNext(s) {
   });
 }
 
+/** 单曲循环：从 0 重新推送当前章节，保持转码 / 烧录 / 字幕设置。 */
+async function replayCurrent(s) {
+  const material = get("SELECT * FROM materials WHERE id = ?", s.materialId);
+  if (!material) { s.state = "ended"; return; }
+  const transcode = s.transcode || "auto";
+  let info;
+  try {
+    info = await castTarget({ baseURL: s.baseURL, material, startSeconds: 0, transcode, burn: !!s.burned, subtitle: s.subtitle || "auto", userId: s.userId });
+  } catch {
+    info = await castTarget({ baseURL: s.baseURL, material, startSeconds: 0, transcode, subtitle: s.subtitle || "auto", userId: s.userId });
+  }
+  await pushToDevice(s.device, info, material);
+  Object.assign(s, {
+    converted: info.converted, burned: !!info.burned, subtitle: info.subtitleChoice,
+    startSeconds: 0, duration: Number(material.duration) || s.duration || 0, startedAt: Date.now(),
+    pausedFor: 0, state: "playing", realPosition: 0, realAt: 0, reported: false,
+    lastSaved: 0,
+  });
+}
+
+/** 播完暂停：停在当前章节末尾，不自动续播。 */
+async function finishPlayback(s) {
+  await soap(s.device, "Stop", { InstanceID: 0 }).catch(() => {});
+  s.state = "ended";
+}
+
 async function tick() {
   const s = session;
   if (!s || s.busy || s.state === "ended") return;
@@ -424,7 +454,9 @@ async function tick() {
       || (info?.state === "STOPPED" && Date.now() - s.startedAt > 5000);
     if (finished) {
       saveProgress(s, s.duration || position, true);
-      await startNext(s);
+      if (s.mode === "loop") await replayCurrent(s);
+      else if (s.mode === "single") await finishPlayback(s);
+      else await startNext(s);
     }
   } catch (e) {
     console.error("[dlna] 看门狗:", e.message);
@@ -435,7 +467,7 @@ function ensureWatchdog() {
   if (!watchdog) watchdog = setInterval(tick, 3000);
 }
 
-export async function startCast({ req, udn, materialId, startSeconds = 0, transcode = "auto", burn = false, subtitle = "auto", duration = 0, userId }) {
+export async function startCast({ req, udn, materialId, startSeconds = 0, transcode = "auto", burn = false, subtitle = "auto", mode = "sequence", duration = 0, userId }) {
   if (!dlnaEnabled()) throw new Error("投屏已在服务端关闭");
   const material = get("SELECT * FROM materials WHERE id = ?", Number(materialId));
   if (!material) throw new Error("章节不存在");
@@ -451,6 +483,7 @@ export async function startCast({ req, udn, materialId, startSeconds = 0, transc
     udn: device.udn, device, userId, courseId: material.course_id,
     materialId: material.id, title: material.title, baseURL: absoluteURL(req),
     converted: info.converted, burned: !!info.burned, subtitle: info.subtitleChoice, transcode,
+    mode: normalizeCastMode(mode),
     startSeconds: info.startSeconds,
     duration: Number(duration) || info.facts?.duration || Number(material.duration) || 0,
     startedAt: Date.now(), pausedFor: 0, state: "playing",
@@ -460,13 +493,22 @@ export async function startCast({ req, udn, materialId, startSeconds = 0, transc
   return sessionView();
 }
 
-export async function control({ req, action, position = 0, subtitle = "auto" }) {
+export async function control({ req, action, position = 0, subtitle = "auto", mode = "sequence" }) {
   if (!session) throw new Error("当前没有投屏会话");
   const s = session;
   const device = s.device;
-  if (action === "play") { await soap(device, "Play", { InstanceID: 0, Speed: 1 }); s.state = "playing"; }
-  else if (action === "pause") { await soap(device, "Pause", { InstanceID: 0 }); s.state = "paused"; }
-  else if (action === "stop") {
+  if (action === "play") {
+    if (s.state === "ended") await replayCurrent(s);
+    else {
+      await soap(device, "Play", { InstanceID: 0, Speed: 1 });
+      s.state = "playing";
+    }
+  } else if (action === "pause") {
+    await soap(device, "Pause", { InstanceID: 0 });
+    s.state = "paused";
+  } else if (action === "mode") {
+    s.mode = normalizeCastMode(mode);
+  } else if (action === "stop") {
     saveProgress(s, estimatePosition(s), false);
     await soap(device, "Stop", { InstanceID: 0 }).catch(() => {});
     session = null;

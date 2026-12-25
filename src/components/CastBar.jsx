@@ -1,6 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
-import { Ban, Check, Subtitles } from "lucide-react";
+import { Ban, Check, ListMusic, PauseCircle, Repeat1, Subtitles } from "lucide-react";
 import { api, fmtDuration, getToken, subtitleTracks } from "../api.js";
+
+const MODE_OPTIONS = [
+  { key: "sequence", label: "顺序播放", Icon: ListMusic },
+  { key: "loop", label: "单曲循环", Icon: Repeat1 },
+  { key: "single", label: "播完暂停", Icon: PauseCircle },
+];
 
 /** 全局投屏条：与 OfflineU 的 CastBar 对应，轮询单会话并接管播放控制。 */
 export default function CastBar() {
@@ -8,6 +14,7 @@ export default function CastBar() {
   const [seek, setSeek] = useState(0);
   const [error, setError] = useState("");
   const [subMenu, setSubMenu] = useState(false);
+  const [modeMenu, setModeMenu] = useState(false);
   const [tracks, setTracks] = useState(null);
   const [loadingTracks, setLoadingTracks] = useState(false);
 
@@ -70,9 +77,15 @@ export default function CastBar() {
   const duration = Number(session.duration) || 0;
   const position = Number(session.position) || 0;
   const selectedSubtitle = session.subtitle || "auto";
+  const currentMode = MODE_OPTIONS.find((m) => m.key === (session.mode || "sequence")) || MODE_OPTIONS[0];
+  const ModeIcon = currentMode.Icon;
   const pickSubtitle = (key) => {
     setSubMenu(false);
     act("subtitle", 0, { subtitle: key });
+  };
+  const pickMode = (key) => {
+    setModeMenu(false);
+    act("mode", 0, { mode: key });
   };
 
   return (
@@ -83,6 +96,7 @@ export default function CastBar() {
           <div className="cast-bar-title">
             {session.lesson_title}
             {session.state === "paused" ? <span className="tag tiny">已暂停</span> : null}
+            {session.state === "ended" ? <span className="tag tiny">已播完</span> : null}
           </div>
           <div className="muted tiny">
             {session.device} · {fmtDuration(position)}{duration ? ` / ${fmtDuration(duration)}` : ""}
@@ -102,7 +116,37 @@ export default function CastBar() {
             <button
               type="button"
               className="btn tiny ghost"
-              onClick={() => setSubMenu((open) => !open)}
+              onClick={() => { setSubMenu(false); setModeMenu((open) => !open); }}
+              title="选择播放结束后的行为"
+              aria-haspopup="menu"
+              aria-expanded={modeMenu}
+            >
+              <ModeIcon size={13} /> {currentMode.label}
+            </button>
+            {modeMenu ? (
+              <>
+                <div className="mode-backdrop" onClick={() => setModeMenu(false)} />
+                <div className="mode-menu" role="menu" aria-label="播放模式">
+                  {MODE_OPTIONS.map((o) => (
+                    <button
+                      key={o.key} type="button" role="menuitemradio" aria-checked={currentMode.key === o.key}
+                      className={currentMode.key === o.key ? "active" : ""}
+                      onClick={() => pickMode(o.key)}
+                    >
+                      <o.Icon size={15} />
+                      <span>{o.label}</span>
+                      {currentMode.key === o.key && <Check size={14} />}
+                    </button>
+                  ))}
+                </div>
+              </>
+            ) : null}
+          </div>
+          <div className="mode-wrap">
+            <button
+              type="button"
+              className="btn tiny ghost"
+              onClick={() => { setModeMenu(false); setSubMenu((open) => !open); }}
               title="选择字幕"
               aria-haspopup="menu"
               aria-expanded={subMenu}
@@ -156,7 +200,7 @@ export default function CastBar() {
             ) : null}
           </div>
           <button type="button" className="btn tiny ghost" onClick={() => act(session.state === "playing" ? "pause" : "play")}>
-            {session.state === "playing" ? "暂停" : "播放"}
+            {session.state === "ended" ? "重播" : session.state === "playing" ? "暂停" : "播放"}
           </button>
           {session.next_material_id ? (
             <button type="button" className="btn tiny ghost" onClick={() => act("next")}>下一节</button>

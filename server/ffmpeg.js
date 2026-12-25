@@ -131,7 +131,12 @@ export async function probe(file) {
         facts = {
           container: String(data.format?.format_name || "").split(",")[0].toLowerCase(),
           duration: Number(data.format?.duration) || 0,
-          video: v ? { codec: String(v.codec_name || "").toLowerCase(), height: Number(v.height) || 0 } : null,
+          video: v ? {
+            codec: String(v.codec_name || "").toLowerCase(),
+            height: Number(v.height) || 0,
+            // 音频文件内嵌的封面图也会作为 video 轨出现（disposition.attached_pic=1）
+            attached: !!v.disposition?.attached_pic,
+          } : null,
           audio: a ? { codec: String(a.codec_name || "").toLowerCase() } : null,
           subtitles: streams.filter((s) => s.codec_type === "subtitle").map(subtitleTrack),
         };
@@ -187,7 +192,7 @@ export function parseFfmpegProbe(stderr) {
   return {
     container: input ? String(input[1]).trim().toLowerCase() : "",
     duration: dur ? Number(dur[1]) * 3600 + Number(dur[2]) * 60 + Number(dur[3]) : 0,
-    video: vline ? { codec: String(vline[2]).toLowerCase(), height: dim ? Number(dim[2]) || 0 : 0 } : null,
+    video: vline ? { codec: String(vline[2]).toLowerCase(), height: dim ? Number(dim[2]) || 0 : 0, attached: /\(attached pic\)/i.test(vline[1]) } : null,
     audio: aline ? { codec: String(aline[2]).toLowerCase() } : null,
     subtitles,
   };
@@ -209,7 +214,10 @@ export function browserPlayable(facts) {
   if (!facts?.container) return "";
   const family = DIRECT_FAMILIES.find((f) => f.names.includes(facts.container));
   if (!family) return "";
-  if (facts.video && !family.video.includes(facts.video.codec)) return "";
+  // 纯音频容器内嵌的封面图不算视频轨：MP3/FLAC 带封面时应直接走原生播放，
+  // 否则会被当成视频走 HLS，而 Chrome 的 MSE 播不了其中的 MP3 音轨（卡在开头）。
+  const video = facts.video && !(facts.video.attached && family.video.length === 0) ? facts.video : null;
+  if (video && !family.video.includes(video.codec)) return "";
   if (facts.audio && !family.audio.includes(facts.audio.codec)) return "";
   return family.mime;
 }
@@ -343,8 +351,10 @@ export function segmentArgs(file, facts, segment, output, { copyVideo: copyVideo
     if (seek > 0) args.push("-ss", "0");
     args.push("-t", formatOffset(duration));
   }
-  // atrim 需要编码，所以有留量时音轨统一转 AAC（HLS 只用于视频，代价可以忽略）。
-  const reencodeAudio = margin > 0 || !copyAudio(facts);
+  // atrim 需要编码，所以有留量时音轨统一转 AAC；首片也不能复制 MP3 —— hls.js 会把分片
+  // 重封装成 fMP4 交给 MSE，而 Chrome 的 MSE 不支持 MP4 里的 MP3 音轨
+  // （audio/mp4; codecs="mp4a.40.34" 为 false），复制 MP3 会让播放卡在开头 ~0.1s。
+  const reencodeAudio = margin > 0 || facts?.audio?.codec !== "aac";
   if (facts?.video) {
     args.push(...(copy ? ["-c:v", "copy"] : videoEncodeArgs(facts)));
     if (facts.audio) {

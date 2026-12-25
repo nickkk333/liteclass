@@ -683,7 +683,7 @@ export default function CourseDetail() {
                       </>
                     )}
                   </div>
-                  <CastMenu material={current} mode={mediaMode} mediaRef={audioRef} onCastSource={applyCastSource} transcode={castTranscode} subtitleTrack={subtitle.selected} compact />
+                  <CastMenu material={current} mode={mediaMode} mediaRef={audioRef} onCastSource={applyCastSource} transcode={castTranscode} subtitleTrack={subtitle.selected} playMode={mode} compact />
                   <button
                     className={`icon-btn player-dir-btn ${dirOpen ? "active" : ""}`}
                     onClick={() => setDirOpen((v) => !v)}

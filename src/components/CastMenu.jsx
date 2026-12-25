@@ -8,7 +8,7 @@ import { useToast } from "./ui.jsx";
  * 1) 系统投屏：AirPlay（Safari / iPhone / iPad）、Chromecast / Miracast 等由浏览器与系统面板提供；
  * 2) 局域网电视：服务端 SSDP 发现 DLNA 设备后直接推送。
  */
-export default function CastMenu({ material, mode, mediaRef, onCasted, onCastSource, transcode = "auto", subtitleTrack = "auto", compact = false }) {
+export default function CastMenu({ material, mode, mediaRef, onCasted, onCastSource, transcode = "auto", subtitleTrack = "auto", playMode = "sequence", compact = false }) {
   const toast = useToast();
   const [open, setOpen] = useState(false);
   const [devices, setDevices] = useState([]);
@@ -133,6 +133,7 @@ export default function CastMenu({ material, mode, mediaRef, onCasted, onCastSou
           transcode,
           burn: wantBurn,
           subtitle: subtitleTrack,
+          mode: playMode,
         },
       });
       toast(`已投屏到 ${device.name}`);

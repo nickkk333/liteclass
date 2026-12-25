@@ -40,6 +40,7 @@ router.post("/dlna/cast", requireAuth, guard, async (req, res) => {
       transcode: String(body.transcode || "auto"),
       burn: body.burn === true || body.burn === "on",
       subtitle: String(body.subtitle || "auto"),
+      mode: String(body.mode || "sequence"),
       duration: Number(body.duration) || 0,
       userId: req.user.id,
     });
@@ -55,6 +56,7 @@ router.post("/dlna/control", requireAuth, guard, async (req, res) => {
       action: String(body.action || ""),
       position: Number(body.position) || 0,
       subtitle: String(body.subtitle || "auto"),
+      mode: String(body.mode || ""),
     });
     res.json({ success: true, ...view });
   } catch (e) { fail(res, e, 400); }
