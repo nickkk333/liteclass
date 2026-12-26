@@ -183,6 +183,17 @@ export default function CourseDetail() {
     api(`/courses/${id}/discussions`).then(setDiscussions).catch(() => {});
   }, [id]);
 
+  // 投屏进度/完成状态变化（播完、拖到末尾、自动切下一节）后刷新目录，及时显示打勾。
+  useEffect(() => {
+    const onCast = (e) => {
+      const detail = e.detail || {};
+      if (detail.active && detail.course_id && Number(detail.course_id) !== Number(id)) return;
+      api(`/courses/${id}`).then(setCourse).catch(() => {});
+    };
+    window.addEventListener("liteclass:cast-session", onCast);
+    return () => window.removeEventListener("liteclass:cast-session", onCast);
+  }, [id]);
+
   useEffect(() => {
     stateRef.current = { currentId, playing, time };
   }, [currentId, playing, time]);
@@ -343,8 +354,15 @@ export default function CourseDetail() {
   const seek = (value) => {
     const el = audioRef.current;
     if (!el) return;
-    el.currentTime = Number(value);
-    setTime(Number(value));
+    const target = Number(value);
+    el.currentTime = target;
+    setTime(target);
+    // 拖到最底（与完成判定一致的 95% 以上）立即记为已学完：
+    // 暂停状态下拖到末尾浏览器不会派发 ended，不能只等播放结束事件。
+    const total = Number(el.duration) || Number(duration) || Number(current?.duration) || 0;
+    if (current && total > 0 && target >= total * 0.95 && !current.completed) {
+      report(current.id, total, total);
+    }
   };
 
   const prev = () => { if (currentIndex > 0) selectMaterial(course.materials[currentIndex - 1]); };

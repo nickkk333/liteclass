@@ -348,6 +348,8 @@ function saveProgress(s, position, completed) {
 
 const CAST_MODES = new Set(["sequence", "loop", "single"]);
 const normalizeCastMode = (value) => (CAST_MODES.has(String(value)) ? String(value) : "sequence");
+const COMPLETE_RATIO = 0.95;
+const isCompletePosition = (position, duration) => duration > 0 && position >= duration * COMPLETE_RATIO;
 
 function nextPlayable(courseId, materialId) {
   const materials = all("SELECT * FROM materials WHERE course_id = ? ORDER BY sort_order ASC, id ASC", courseId);
@@ -359,6 +361,7 @@ function nextPlayable(courseId, materialId) {
 export function sessionView() {
   if (!session) return { active: false, dlna_enabled: dlnaEnabled(), ffmpeg_available: ffmpegAvailable() };
   const { next } = nextPlayable(session.courseId, session.materialId);
+  const progress = get("SELECT completed FROM progress WHERE user_id = ? AND material_id = ?", session.userId, session.materialId);
   return {
     active: true,
     udn: session.device.udn,
@@ -373,6 +376,7 @@ export function sessionView() {
     burned: !!session.burned,
     subtitle: session.subtitle || "auto",
     mode: session.mode || "sequence",
+    material_completed: !!progress?.completed,
     reported: session.reported,
     next_title: next?.title || "",
     next_material_id: next?.id || null,
@@ -433,6 +437,14 @@ async function finishPlayback(s) {
   s.state = "ended";
 }
 
+/** 当前章节播完（自然结束或拖到最底）：记录完成并按播放模式续播 / 重播 / 停止。 */
+async function handleFinished(s) {
+  saveProgress(s, s.duration || estimatePosition(s), true);
+  if (s.mode === "loop") await replayCurrent(s);
+  else if (s.mode === "single") await finishPlayback(s);
+  else await startNext(s);
+}
+
 async function tick() {
   const s = session;
   if (!s || s.busy || s.state === "ended") return;
@@ -449,15 +461,10 @@ async function tick() {
       else if (info.state === "PAUSED_PLAYBACK") s.state = "paused";
     }
     const position = estimatePosition(s);
-    if (position - s.lastSaved >= 15) saveProgress(s, position, false);
+    if (position - s.lastSaved >= 15) saveProgress(s, position, isCompletePosition(position, s.duration));
     const finished = (s.duration > 0 && position >= s.duration - 2)
       || (info?.state === "STOPPED" && Date.now() - s.startedAt > 5000);
-    if (finished) {
-      saveProgress(s, s.duration || position, true);
-      if (s.mode === "loop") await replayCurrent(s);
-      else if (s.mode === "single") await finishPlayback(s);
-      else await startNext(s);
-    }
+    if (finished) await handleFinished(s);
   } catch (e) {
     console.error("[dlna] 看门狗:", e.message);
   } finally { if (session === s) s.busy = false; }
@@ -509,7 +516,8 @@ export async function control({ req, action, position = 0, subtitle = "auto", mo
   } else if (action === "mode") {
     s.mode = normalizeCastMode(mode);
   } else if (action === "stop") {
-    saveProgress(s, estimatePosition(s), false);
+    const position = estimatePosition(s);
+    saveProgress(s, position, isCompletePosition(position, s.duration));
     await soap(device, "Stop", { InstanceID: 0 }).catch(() => {});
     session = null;
     if (watchdog) { clearInterval(watchdog); watchdog = null; }
@@ -537,6 +545,19 @@ export async function control({ req, action, position = 0, subtitle = "auto", mo
     });
   } else if (action === "seek") {
     const seconds = Math.max(0, Number(position) || 0);
+    const dur = Number(s.duration) || 0;
+    // 拖到最底（进度条最大值按秒取整，允许 1 秒误差）按播完处理并打勾；
+    // 播放中按当前模式切下一节/重播/暂停，暂停中停在末尾等用户决定。
+    if (dur > 0 && seconds >= dur - 1) {
+      s.realPosition = dur;
+      s.realAt = Date.now();
+      s.reported = true;
+      saveProgress(s, dur, true);
+      if (s.state === "playing") await handleFinished(s);
+      else await finishPlayback(s);
+      return sessionView();
+    }
+    if (isCompletePosition(seconds, dur)) saveProgress(s, seconds, true);
     if (s.converted) {
       const material = get("SELECT * FROM materials WHERE id = ?", s.materialId);
       const info = await castTarget({ baseURL: absoluteURL(req), material, startSeconds: seconds, transcode: "on", burn: !!s.burned, subtitle: s.subtitle || "auto", userId: s.userId });

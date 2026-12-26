@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Ban, Check, ListMusic, PauseCircle, Repeat1, Subtitles } from "lucide-react";
 import { api, fmtDuration, getToken, subtitleTracks } from "../api.js";
 
@@ -17,6 +17,8 @@ export default function CastBar() {
   const [modeMenu, setModeMenu] = useState(false);
   const [tracks, setTracks] = useState(null);
   const [loadingTracks, setLoadingTracks] = useState(false);
+  const lastKeyRef = useRef("");
+  const draggingRef = useRef(false);
 
   useEffect(() => {
     if (!getToken()) { setSession(null); return undefined; }
@@ -27,7 +29,17 @@ export default function CastBar() {
         const view = await api("/dlna/session");
         if (!alive) return;
         setSession(view);
-        setSeek((current) => Number(view.position) || current || 0);
+        // 拖动进度条期间轮询不能把滑块拽回当前播放位置
+        if (!draggingRef.current) setSeek((current) => Number(view.position) || current || 0);
+        // 章节、完成状态或会话开关变化时通知课程页刷新目录勾选
+        // （投屏播完 / 拖到末尾后服务端会写 progress，但列表不会自己更新）。
+        const key = view?.active
+          ? `${view.course_id}|${view.material_id}|${view.material_completed ? 1 : 0}`
+          : "inactive";
+        if (key !== lastKeyRef.current) {
+          lastKeyRef.current = key;
+          window.dispatchEvent(new CustomEvent("liteclass:cast-session", { detail: view }));
+        }
       } catch (e) { if (e.status === 401 && timer) clearInterval(timer); }
     };
     poll();
@@ -106,8 +118,21 @@ export default function CastBar() {
         <input
           className="cast-bar-seek" type="range" min="0" max={Math.max(duration, 1)} value={Math.min(seek, Math.max(duration, 1))}
           onChange={(e) => setSeek(Number(e.target.value))}
-          onPointerUp={() => act("seek", seek)}
-          onKeyUp={() => act("seek", seek)}
+          onPointerDown={() => { draggingRef.current = true; }}
+          onPointerUp={(e) => {
+            draggingRef.current = false;
+            const value = Number(e.currentTarget.value);
+            setSeek(value);
+            act("seek", value);
+          }}
+          onKeyDown={() => { draggingRef.current = true; }}
+          onKeyUp={(e) => {
+            draggingRef.current = false;
+            const value = Number(e.currentTarget.value);
+            setSeek(value);
+            act("seek", value);
+          }}
+          onBlur={() => { draggingRef.current = false; }}
           disabled={!duration}
           aria-label="投屏进度"
         />
