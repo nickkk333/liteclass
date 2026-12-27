@@ -4,7 +4,7 @@ import { XMLParser } from "fast-xml-parser";
 import { get, all, run, now } from "./db.js";
 import { resolveMaterialFile, readCappedFile } from "./files.js";
 import { extOf, mimeOf, previewMode, VIDEO_EXTS } from "./media.js";
-import { probe, ffmpegAvailable, castPlan, formatClock } from "./ffmpeg.js";
+import { probe, ffmpegAvailable, castPlan, formatClock, hasRealVideo } from "./ffmpeg.js";
 import { castStream, embeddedSubtitleVTT, pickTextTrack, subtitleBurnFile } from "./transcode.js";
 import { convertSubtitleToVTT, subtitleText, vttToSRT } from "./subtitles.js";
 
@@ -132,13 +132,18 @@ const clockToSeconds = (value) => {
 };
 
 async function positionInfo(device) {
-  const text = await soap(device, "GetPositionInfo", { InstanceID: 0 });
-  const info = parser.parse(text)?.Envelope?.Body?.GetPositionInfoResponse;
+  // TransportState 属于 GetTransportInfo（GetPositionInfo 里通常没有），两者都要取。
+  const [posText, transText] = await Promise.all([
+    soap(device, "GetPositionInfo", { InstanceID: 0 }),
+    soap(device, "GetTransportInfo", { InstanceID: 0 }).catch(() => ""),
+  ]);
+  const info = parser.parse(posText)?.Envelope?.Body?.GetPositionInfoResponse;
   if (!info) return null;
+  const trans = transText ? parser.parse(transText)?.Envelope?.Body?.GetTransportInfoResponse : null;
   return {
     position: clockToSeconds(info.RelTime),
     duration: clockToSeconds(info.TrackDuration),
-    state: String(info.TransportState || "").toUpperCase(),
+    state: String(trans?.CurrentTransportState || info.TransportState || "").toUpperCase(),
   };
 }
 
@@ -270,6 +275,11 @@ async function castTarget({ baseURL, material, startSeconds = 0, transcode = "au
   if (!target) throw new Error("章节文件不存在");
   const remote = !!target.remote;
   const facts = !remote ? await probe(target.path) : null;
+  if (!remote && facts?.duration > 0 && !Number(material.duration)) {
+    // 顺手把探测到的真实时长写回章节，后续自动连播不必依赖不可靠的 TrackDuration。
+    run("UPDATE materials SET duration = ? WHERE id = ? AND COALESCE(duration, 0) = 0", Math.round(facts.duration), material.id);
+  }
+  const realVideo = hasRealVideo(facts);
   const plan = remote
     ? { needs_transcode: false, transcode_available: false }
     : castPlan(facts, extOf(material.file_path || material.title), ffmpegAvailable());
@@ -279,7 +289,7 @@ async function castTarget({ baseURL, material, startSeconds = 0, transcode = "au
   if (burn) {
     if (remote) throw new Error("远程来源不支持烧录字幕");
     if (!ffmpegAvailable()) throw new Error("需要 ffmpeg 才能烧录字幕");
-    if (!facts?.video) throw new Error("只有视频章节需要烧录字幕");
+    if (!realVideo) throw new Error("只有视频章节需要烧录字幕");
     if (!kind) throw new Error("该章节没有可用字幕，无法烧录");
   }
   const burned = !!burn;
@@ -293,21 +303,21 @@ async function castTarget({ baseURL, material, startSeconds = 0, transcode = "au
     ? `${baseURL}/api/dlna/stream?id=${material.id}&start=${offset}&cast=${token}${burned ? `&burn=1${trackQuery}` : ""}`
     : `${baseURL}/api/stream/${material.id}?cast=${token}`;
   const mime = converted
-    ? (facts?.video ? "video/mp2t" : "audio/aac")
+    ? (realVideo ? "video/mp2t" : (facts?.audio?.codec === "mp3" ? "audio/mpeg" : "audio/aac"))
     : (mimeOf(material.file_path || material.title, material.mime_type || "application/octet-stream"));
   // 转码流是从 offset 处起播的，字幕时间轴也要一起平移，否则一开始就对不上。
   // 烧录模式下字幕已经在画面里，不再另外推送外挂字幕。
   const caption = burned || !kind
     ? null
     : { ...kind, url: `${baseURL}/api/dlna/subtitle/${material.id}${kind.ext}?cast=${token}&from=${converted ? offset : 0}${trackQuery}` };
-  return { url, mime, converted, burned, target, facts, startSeconds, plan, remote, subtitle: caption, subtitleChoice: choice };
+  return { url, mime, converted, burned, target, facts, startSeconds, plan, remote, subtitle: caption, subtitleChoice: choice, token };
 }
 
 async function pushToDevice(device, info, material) {
   await soap(device, "SetAVTransportURI", {
     InstanceID: 0,
     CurrentURI: info.url,
-    CurrentURIMetaData: didlLite(material.title, info.url, info.mime, !!info.facts?.video, info.subtitle),
+    CurrentURIMetaData: didlLite(material.title, info.url, info.mime, hasRealVideo(info.facts), info.subtitle),
   });
   await soap(device, "Play", { InstanceID: 0, Speed: 1 });
   if (!info.converted && info.startSeconds > 0) {
@@ -320,15 +330,34 @@ async function pushToDevice(device, info, material) {
 let session = null;
 let watchdog = null;
 
-function estimatePosition(s) {
-  const nowMs = Date.now();
+function playingElapsed(s, nowMs) {
+  const paused = (s.pausedFor || 0) + (s.pausedAt ? (nowMs - s.pausedAt) / 1000 : 0);
+  return Math.max(0, (nowMs - s.startedAt) / 1000 - paused);
+}
+
+function estimatePosition(s, nowMs = Date.now()) {
   if (s.reported && nowMs - s.realAt < 12000) {
-    const elapsed = s.state === "playing" ? (nowMs - s.realAt) / 1000 : 0;
+    const elapsed = s.state === "playing" && !s.pausedAt ? (nowMs - s.realAt) / 1000 : 0;
     return Math.max(0, s.realPosition + elapsed);
   }
-  const elapsed = (nowMs - s.startedAt) / 1000 - (s.pausedFor || 0);
-  const value = (s.startSeconds || 0) + Math.max(0, elapsed);
+  const value = (s.startSeconds || 0) + playingElapsed(s, nowMs);
   return s.duration > 0 ? Math.min(value, s.duration) : value;
+}
+
+function markPaused(s, nowMs = Date.now(), byUser = false) {
+  if (s.state === "ended") return;
+  if (!s.pausedAt) s.pausedAt = nowMs;
+  if (byUser) s.userPaused = true;
+  s.state = "paused";
+}
+
+function markPlaying(s, nowMs = Date.now()) {
+  if (s.pausedAt) {
+    s.pausedFor = (s.pausedFor || 0) + (nowMs - s.pausedAt) / 1000;
+    s.pausedAt = 0;
+  }
+  s.userPaused = false;
+  s.state = "playing";
 }
 
 function saveProgress(s, position, completed) {
@@ -403,12 +432,9 @@ async function startNext(s) {
   }
   await pushToDevice(s.device, info, next);
   Object.assign(s, {
-    materialId: next.id, title: next.title, converted: info.converted, burned: !!info.burned,
-    subtitle: info.subtitleChoice,
-    startSeconds: 0, duration: Number(next.duration) || 0, startedAt: Date.now(),
-    pausedFor: 0, state: "playing", realPosition: 0, realAt: 0, reported: false,
-    lastSaved: 0,
+    materialId: next.id, title: next.title,
   });
+  resetPlaybackState(s, info, Number(info.facts?.duration) || Number(next.duration) || 0);
 }
 
 /** 单曲循环：从 0 重新推送当前章节，保持转码 / 烧录 / 字幕设置。 */
@@ -423,47 +449,180 @@ async function replayCurrent(s) {
     info = await castTarget({ baseURL: s.baseURL, material, startSeconds: 0, transcode, subtitle: s.subtitle || "auto", userId: s.userId });
   }
   await pushToDevice(s.device, info, material);
-  Object.assign(s, {
-    converted: info.converted, burned: !!info.burned, subtitle: info.subtitleChoice,
-    startSeconds: 0, duration: Number(material.duration) || s.duration || 0, startedAt: Date.now(),
-    pausedFor: 0, state: "playing", realPosition: 0, realAt: 0, reported: false,
-    lastSaved: 0,
-  });
+  resetPlaybackState(s, info, Number(info.facts?.duration) || Number(material.duration) || s.duration || 0);
 }
 
 /** 播完暂停：停在当前章节末尾，不自动续播。 */
 async function finishPlayback(s) {
   await soap(s.device, "Stop", { InstanceID: 0 }).catch(() => {});
+  s.resumeAt = null;
+  s.interruptedAt = 0;
   s.state = "ended";
 }
 
 /** 当前章节播完（自然结束或拖到最底）：记录完成并按播放模式续播 / 重播 / 停止。 */
 async function handleFinished(s) {
   saveProgress(s, s.duration || estimatePosition(s), true);
+  s.resumeAt = null;
+  s.interruptedAt = 0;
   if (s.mode === "loop") await replayCurrent(s);
   else if (s.mode === "single") await finishPlayback(s);
   else await startNext(s);
 }
+
+const RESTORE_WAIT_MS = 8000;      // 打断后设备迟迟不自动恢复：超时主动从断点续播
+const REGRESSION_SECONDS = 5;      // 进度突然回退超过该秒数视为被打断重播
+const END_MARGIN_SECONDS = 8;      // 接近末尾时的进度回落按自然播完处理（音箱播完会把进度归零）
 
 async function tick() {
   const s = session;
   if (!s || s.busy || s.state === "ended") return;
   s.busy = true;
   try {
+    const nowMs = Date.now();
     let info = null;
     try { info = await positionInfo(s.device); } catch {}
-    if (info) {
-      s.realPosition = info.position;
-      s.realAt = Date.now();
-      s.reported = info.position > 0;
-      if (info.duration > 0) s.duration = info.duration;
-      if (info.state === "PLAYING") s.state = "playing";
-      else if (info.state === "PAUSED_PLAYBACK") s.state = "paused";
+    if (session !== s) return;
+
+    const duration = Math.max(0, Number(s.duration) || 0);
+    const prevEstimate = estimatePosition(s, nowMs);
+    const prevAbs = Math.max(s.lastAbsPos || 0, prevEstimate);
+    const elapsedAbs = (s.startSeconds || 0) + playingElapsed(s, nowMs);
+    const nearEnd = duration > 0 && (prevAbs >= duration - END_MARGIN_SECONDS || elapsedAbs >= duration - END_MARGIN_SECONDS);
+
+    const st = String(info?.state || "").toUpperCase();
+    const rel = Math.max(0, Number(info?.position) || 0);
+    const abs = (s.basePosition || 0) + rel;
+    if (info && info.duration > 0 && !duration) s.duration = info.duration;
+
+    // 直连流从中间起播/回到断点时，设备刚 Play 就 Seek 往往会被忽略（小爱音箱如此），
+    // 等设备真正开始播放后再补一次 Seek，并在确认前不做打断/播完判断。
+    if (s.pendingSeek != null) {
+      const target = s.pendingSeek;
+      const issuedAt = s.pendingSeekAt || 0;
+      const seekNow = async () => {
+        try {
+          await soap(s.device, "Seek", { InstanceID: 0, Unit: "REL_TIME", Target: formatClock(target) });
+          s.pendingSeekAt = Date.now();
+          s.pendingSeekTries = (s.pendingSeekTries || 0) + 1;
+        } catch {}
+      };
+      if (!issuedAt) {
+        // 设备自己已 Seek 生效，或已经自然播到目标附近，就不必补 Seek
+        if (abs >= target - 1 && abs <= target + 12) {
+          s.pendingSeek = null;
+          s.pendingSeekTries = 0;
+        } else if (st === "PLAYING") {
+          if (nowMs - s.startedAt >= 700) {
+            if ((s.pendingSeekTries || 0) >= 5) { s.pendingSeek = null; s.pendingSeekTries = 0; }
+            else await seekNow();
+            return;
+          }
+          return;
+        } else if ((st === "STOPPED" || st === "NO_MEDIA_PRESENT" || !st) && nowMs - s.startedAt > 4000) {
+          await soap(s.device, "Play", { InstanceID: 0, Speed: 1 }).catch(() => {});
+          s.startedAt = nowMs;
+          return;
+        } else return;
+      } else {
+        const expected = target + (nowMs - issuedAt) / 1000;
+        if (Math.abs(abs - expected) <= 4) {
+          // Seek 已生效
+          s.pendingSeek = null;
+          s.pendingSeekAt = 0;
+          s.pendingSeekTries = 0;
+        } else if (st === "PLAYING") {
+          if ((s.pendingSeekTries || 0) >= 5) { s.pendingSeek = null; s.pendingSeekAt = 0; s.pendingSeekTries = 0; }
+          else {
+            await seekNow();
+            return;
+          }
+        } else return;
+      }
     }
-    const position = estimatePosition(s);
-    if (position - s.lastSaved >= 15) saveProgress(s, position, isCompletePosition(position, s.duration));
-    const finished = (s.duration > 0 && position >= s.duration - 2)
-      || (info?.state === "STOPPED" && Date.now() - s.startedAt > 5000);
+
+    if (s.resumeAt != null) {
+      // 已记录断点：等设备恢复；设备从头重播则拉回断点，超时仍未恢复也主动续播
+      if (st === "PLAYING") {
+        if (Math.abs(abs - s.resumeAt) <= REGRESSION_SECONDS) {
+          s.resumeAt = null;
+          s.interruptedAt = 0;
+          markPlaying(s, nowMs);
+          s.realPosition = abs;
+          s.realAt = nowMs;
+          s.reported = rel > 0;
+          if (rel > 0) s.lastAbsPos = Math.max(s.lastAbsPos || 0, abs);
+        } else {
+          await pushAt(s, s.resumeAt);
+          return;
+        }
+      } else {
+        if (!s.pausedAt) markPaused(s, nowMs);
+        if (st === "STOPPED" || st === "NO_MEDIA_PRESENT" || !st) {
+          if (nowMs - (s.interruptedAt || nowMs) >= RESTORE_WAIT_MS) {
+            await pushAt(s, s.resumeAt);
+            return;
+          }
+        }
+      }
+    } else if (info) {
+      const regressed = duration > 0 && prevAbs >= 6 && abs + REGRESSION_SECONDS < prevAbs && !nearEnd;
+      if (st === "PLAYING") {
+        if (regressed && nowMs - (s.lastRestoreAt || 0) > 10000) {
+          // 外部打断（如整点报时）后设备自行从头重播：退回打断前的位置
+          s.resumeAt = prevEstimate;
+          s.interruptedAt = nowMs;
+          markPaused(s, nowMs);
+          await pushAt(s, prevEstimate);
+          return;
+        }
+        markPlaying(s, nowMs);
+        s.realPosition = abs;
+        s.realAt = nowMs;
+        s.reported = rel > 0;
+        if (rel > 0) s.lastAbsPos = Math.max(s.lastAbsPos || 0, abs);
+      } else if (st === "PAUSED_PLAYBACK") {
+        if (regressed) {
+          s.resumeAt = prevEstimate;
+          s.interruptedAt = nowMs;
+        }
+        markPaused(s, nowMs);
+        s.realPosition = abs;
+        s.realAt = nowMs;
+        s.reported = rel > 0;
+        if (rel > 0 && s.resumeAt == null) s.lastAbsPos = Math.max(s.lastAbsPos || 0, abs);
+      } else if (st === "STOPPED" || st === "NO_MEDIA_PRESENT") {
+        if (duration > 0 && !nearEnd && !s.userPaused && nowMs - s.startedAt > 4000) {
+          // 播放中途被外部停止（报时等）：记下断点，保持会话等待恢复
+          if (s.resumeAt == null) {
+            s.resumeAt = prevEstimate;
+            s.interruptedAt = nowMs;
+          }
+          markPaused(s, nowMs);
+        } else {
+          s.realPosition = abs;
+          s.realAt = nowMs;
+          s.reported = rel > 0;
+          if (rel > 0) s.lastAbsPos = Math.max(s.lastAbsPos || 0, abs);
+        }
+      } else if (rel > 0) {
+        // TRANSITIONING 等瞬态：同步进度但不改状态
+        s.realPosition = abs;
+        s.realAt = nowMs;
+        s.reported = true;
+        s.lastAbsPos = Math.max(s.lastAbsPos || 0, abs);
+      }
+    }
+
+    const position = estimatePosition(s, nowMs);
+    if (s.resumeAt == null && position - s.lastSaved >= 15) {
+      saveProgress(s, position, isCompletePosition(position, s.duration));
+    }
+    const stopped = st === "STOPPED" || st === "NO_MEDIA_PRESENT";
+    const finished = s.resumeAt == null && (
+      (s.duration > 0 && position >= s.duration - 2)
+      || (stopped && nowMs - s.startedAt > 5000 && (s.duration <= 0 || nearEnd))
+    );
     if (finished) await handleFinished(s);
   } catch (e) {
     console.error("[dlna] 看门狗:", e.message);
@@ -472,6 +631,47 @@ async function tick() {
 
 function ensureWatchdog() {
   if (!watchdog) watchdog = setInterval(tick, 3000);
+}
+
+/** 断开打断后恢复到指定进度：重新推送当前章节（转码流从断点起播 / 直连流用 Seek）。 */
+async function pushAt(s, seconds) {
+  const material = get("SELECT * FROM materials WHERE id = ?", s.materialId);
+  if (!material) { session = null; return; }
+  const dur = Number(s.duration) || Number(material.duration) || 0;
+  const target = Math.max(0, Math.floor(dur > 0 ? Math.min(seconds, Math.max(0, dur - 1)) : seconds));
+  const transcode = s.transcode || "auto";
+  let info;
+  try {
+    info = await castTarget({ baseURL: s.baseURL, material, startSeconds: target, transcode, burn: !!s.burned, subtitle: s.subtitle || "auto", userId: s.userId });
+  } catch {
+    info = await castTarget({ baseURL: s.baseURL, material, startSeconds: target, transcode, subtitle: s.subtitle || "auto", userId: s.userId });
+  }
+  await pushToDevice(s.device, info, material);
+  const nowMs = Date.now();
+  Object.assign(s, {
+    converted: info.converted, burned: !!info.burned, subtitle: info.subtitleChoice,
+    streamToken: info.token,
+    startSeconds: target, basePosition: info.converted ? target : 0,
+    duration: Number(info.facts?.duration) || dur,
+    startedAt: nowMs, pausedFor: 0, pausedAt: 0, state: "playing",
+    realPosition: target, realAt: nowMs, reported: true,
+    lastAbsPos: target, lastSaved: target,
+    resumeAt: null, interruptedAt: 0, lastRestoreAt: nowMs,
+    pendingSeek: !info.converted && target > 0 ? target : null, pendingSeekAt: 0, pendingSeekTries: 0,
+    userPaused: false,
+  });
+}
+
+function resetPlaybackState(s, info, duration) {
+  Object.assign(s, {
+    converted: info.converted, burned: !!info.burned, subtitle: info.subtitleChoice,
+    streamToken: info.token,
+    startSeconds: 0, basePosition: 0, duration,
+    startedAt: Date.now(), pausedFor: 0, pausedAt: 0, state: "playing",
+    realPosition: 0, realAt: 0, reported: false, lastSaved: 0,
+    lastAbsPos: 0, resumeAt: null, interruptedAt: 0, lastRestoreAt: 0,
+    pendingSeek: null, pendingSeekAt: 0, pendingSeekTries: 0, userPaused: false,
+  });
 }
 
 export async function startCast({ req, udn, materialId, startSeconds = 0, transcode = "auto", burn = false, subtitle = "auto", mode = "sequence", duration = 0, userId }) {
@@ -491,10 +691,16 @@ export async function startCast({ req, udn, materialId, startSeconds = 0, transc
     materialId: material.id, title: material.title, baseURL: absoluteURL(req),
     converted: info.converted, burned: !!info.burned, subtitle: info.subtitleChoice, transcode,
     mode: normalizeCastMode(mode),
+    streamToken: info.token,
     startSeconds: info.startSeconds,
-    duration: Number(duration) || info.facts?.duration || Number(material.duration) || 0,
-    startedAt: Date.now(), pausedFor: 0, state: "playing",
-    realPosition: 0, realAt: 0, reported: false, lastSaved: 0, busy: false,
+    basePosition: info.converted ? info.startSeconds : 0,
+    duration: Number(info.facts?.duration) || Number(duration) || Number(material.duration) || 0,
+    startedAt: Date.now(), pausedFor: 0, pausedAt: 0, state: "playing",
+    realPosition: info.startSeconds, realAt: Date.now(), reported: info.startSeconds > 0,
+    lastSaved: 0, lastAbsPos: info.startSeconds,
+    resumeAt: null, interruptedAt: 0, lastRestoreAt: 0, busy: false,
+    pendingSeek: !info.converted && info.startSeconds > 0 ? info.startSeconds : null, pendingSeekAt: 0, pendingSeekTries: 0,
+    userPaused: false,
   };
   ensureWatchdog();
   return sessionView();
@@ -506,17 +712,27 @@ export async function control({ req, action, position = 0, subtitle = "auto", mo
   const device = s.device;
   if (action === "play") {
     if (s.state === "ended") await replayCurrent(s);
-    else {
+    else if (s.resumeAt != null) await pushAt(s, s.resumeAt);
+    else if (s.userPaused) {
+      // 音箱可能把暂停实现为停止（Play 会从头开始），暂停后继续时从暂停位置重新推送
+      const pos = Math.floor(estimatePosition(s));
+      s.userPaused = false;
+      if (pos > 1) await pushAt(s, pos);
+      else {
+        await soap(device, "Play", { InstanceID: 0, Speed: 1 });
+        markPlaying(s);
+      }
+    } else {
       await soap(device, "Play", { InstanceID: 0, Speed: 1 });
-      s.state = "playing";
+      markPlaying(s);
     }
   } else if (action === "pause") {
     await soap(device, "Pause", { InstanceID: 0 });
-    s.state = "paused";
+    markPaused(s, Date.now(), true);
   } else if (action === "mode") {
     s.mode = normalizeCastMode(mode);
   } else if (action === "stop") {
-    const position = estimatePosition(s);
+    const position = s.resumeAt != null ? s.resumeAt : estimatePosition(s);
     saveProgress(s, position, isCompletePosition(position, s.duration));
     await soap(device, "Stop", { InstanceID: 0 }).catch(() => {});
     session = null;
@@ -537,11 +753,16 @@ export async function control({ req, action, position = 0, subtitle = "auto", mo
     } catch (e) {
       throw new Error(`切换字幕失败：${e.message || e}`);
     }
+    const nowMs = Date.now();
     Object.assign(s, {
       converted: info.converted, burned: !!info.burned, subtitle: info.subtitleChoice,
-      startSeconds: seconds, startedAt: Date.now(),
-      realPosition: seconds, realAt: Date.now(), reported: true,
-      pausedFor: 0, lastSaved: seconds, state: "playing",
+      streamToken: info.token,
+      startSeconds: seconds, basePosition: info.converted ? seconds : 0,
+      startedAt: nowMs,
+      realPosition: seconds, realAt: nowMs, reported: true,
+      pausedFor: 0, pausedAt: 0, lastSaved: seconds, lastAbsPos: seconds,
+      resumeAt: null, interruptedAt: 0, state: "playing",
+      pendingSeek: !info.converted && seconds > 0 ? seconds : null, pendingSeekAt: 0, pendingSeekTries: 0,
     });
   } else if (action === "seek") {
     const seconds = Math.max(0, Number(position) || 0);
@@ -558,20 +779,36 @@ export async function control({ req, action, position = 0, subtitle = "auto", mo
       return sessionView();
     }
     if (isCompletePosition(seconds, dur)) saveProgress(s, seconds, true);
+    const wasPaused = s.state === "paused";
     if (s.converted) {
       const material = get("SELECT * FROM materials WHERE id = ?", s.materialId);
       const info = await castTarget({ baseURL: absoluteURL(req), material, startSeconds: seconds, transcode: "on", burn: !!s.burned, subtitle: s.subtitle || "auto", userId: s.userId });
       await pushToDevice(device, info, material);
-      s.startSeconds = seconds;
-      s.startedAt = Date.now();
-      s.realPosition = seconds;
-      s.realAt = Date.now();
-      s.reported = true;
+      const nowMs = Date.now();
+      Object.assign(s, {
+        streamToken: info.token, startSeconds: seconds, basePosition: seconds,
+        duration: Number(info.facts?.duration) || s.duration || 0,
+        startedAt: nowMs, pausedFor: 0, pausedAt: 0, state: "playing",
+        realPosition: seconds, realAt: nowMs, reported: true,
+        lastAbsPos: seconds, resumeAt: null, interruptedAt: 0,
+        pendingSeek: null, pendingSeekAt: 0, pendingSeekTries: 0,
+      });
     } else {
       await soap(device, "Seek", { InstanceID: 0, Unit: "REL_TIME", Target: formatClock(seconds) });
+      const nowMs = Date.now();
+      s.startSeconds = seconds;
+      s.basePosition = 0;
+      s.startedAt = nowMs;
+      s.pausedFor = 0;
+      s.pausedAt = wasPaused ? nowMs : 0;
       s.realPosition = seconds;
-      s.realAt = Date.now();
+      s.realAt = nowMs;
       s.reported = true;
+      s.lastAbsPos = seconds;
+      s.resumeAt = null;
+      s.interruptedAt = 0;
+      s.pendingSeek = null;
+      s.pendingSeekTries = 0;
     }
   } else throw new Error("未知的投屏操作");
   return sessionView();
@@ -580,7 +817,8 @@ export async function control({ req, action, position = 0, subtitle = "auto", mo
 /** 电视拉取的转码流：靠一次性 cast 令牌鉴权，不依赖浏览器 JWT。 */
 export async function streamHandler(req, res) {
   const id = Number(req.query.id);
-  if (!validCastToken(req.query.cast, id)) return res.status(401).type("text/plain").send("投屏令牌无效");
+  const token = String(req.query.cast || "");
+  if (!validCastToken(token, id)) return res.status(401).type("text/plain").send("投屏令牌无效");
   const material = get("SELECT * FROM materials WHERE id = ?", id);
   const target = material && resolveMaterialFile(material);
   if (!target) return res.status(404).type("text/plain").send("章节不存在");
@@ -590,14 +828,38 @@ export async function streamHandler(req, res) {
     video: VIDEO_EXTS.has(extOf(target.path)) ? { codec: "unknown", height: 0 } : null,
     audio: { codec: "unknown" }, duration: 0,
   };
+  const realVideo = hasRealVideo(facts);
   if (req.method === "HEAD") {
-    res.setHeader("Content-Type", facts.video ? "video/mp2t" : "audio/aac");
+    res.setHeader("Content-Type", realVideo ? "video/mp2t" : (facts.audio?.codec === "mp3" ? "audio/mpeg" : "audio/aac"));
     return res.status(200).end();
+  }
+  let start = Math.max(0, Number(req.query.start) || 0);
+  // 同一播放地址被设备再次请求（整点报时等外部打断后重新拉流）：
+  // 从当前播放进度续播，避免转码流又从 0 重头开始。
+  const entry = castTokens.get(token);
+  if (entry) {
+    entry.fetches = (entry.fetches || 0) + 1;
+    const s = session;
+    if (entry.fetches > 1 && s && s.streamToken === token && s.materialId === id && s.state !== "ended") {
+      const est = Math.round(estimatePosition(s));
+      const dur = Math.max(0, Number(s.duration) || 0);
+      if (est > 3 && (!dur || est < dur - 1)) {
+        start = est;
+        const nowMs = Date.now();
+        Object.assign(s, {
+          basePosition: start, startSeconds: start, startedAt: nowMs,
+          pausedFor: 0, pausedAt: 0, state: "playing",
+          realPosition: start, realAt: nowMs, reported: true,
+          lastAbsPos: Math.max(s.lastAbsPos || 0, start),
+          resumeAt: null, interruptedAt: 0,
+        });
+      }
+    }
   }
   // burn=1：把字幕烧进画面再推给电视（电视不支持外挂字幕时用）。
   let burn = "";
-  if (req.query.burn === "1" && facts.video) {
+  if (req.query.burn === "1" && realVideo) {
     try { burn = await subtitleBurnFile(material, embeddedSubtitleChoice(req.query.track)); } catch { burn = ""; }
   }
-  castStream(target, facts, Number(req.query.start) || 0, req, res, burn || "");
+  castStream(target, facts, start, req, res, burn || "");
 }

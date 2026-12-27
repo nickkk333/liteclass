@@ -2,7 +2,7 @@ import { Router } from "express";
 import { requireAuth } from "../auth.js";
 import { get } from "../db.js";
 import { resolveMaterialFile } from "../files.js";
-import { probe, ffmpegAvailable } from "../ffmpeg.js";
+import { probe, ffmpegAvailable, hasRealVideo } from "../ffmpeg.js";
 import { burnStream, subtitleBurnFile } from "../transcode.js";
 import { issueCastToken, validCastToken, absoluteURL, subtitleChoiceOf, embeddedSubtitleChoice } from "../dlna.js";
 
@@ -19,7 +19,7 @@ async function burnable(material, subtitle = null, choice = "auto") {
   if (target.remote) return { error: ["远程来源不支持烧录字幕", 501] };
   if (!ffmpegAvailable()) return { error: ["服务端未安装 ffmpeg，无法烧录字幕", 501] };
   const facts = await probe(target.path);
-  if (!facts?.video) return { error: ["只有视频章节需要烧录字幕", 400] };
+  if (!hasRealVideo(facts)) return { error: ["只有视频章节需要烧录字幕", 400] };
   const subtitleFile = await subtitleBurnFile(material, subtitle);
   if (!subtitleFile) return { error: ["该章节没有可用字幕", 400] };
   return { target, facts, subtitleFile };

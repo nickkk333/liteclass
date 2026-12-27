@@ -125,7 +125,8 @@ export async function probe(file) {
       );
       const data = JSON.parse(stdout);
       const streams = Array.isArray(data.streams) ? data.streams : [];
-      const v = streams.find((s) => s.codec_type === "video");
+      const v = streams.find((s) => s.codec_type === "video" && !s.disposition?.attached_pic)
+        || streams.find((s) => s.codec_type === "video");
       const a = streams.find((s) => s.codec_type === "audio");
       if (v || a) {
         facts = {
@@ -209,6 +210,12 @@ const DIRECT_FAMILIES = [
   { names: ["aac"], video: [], audio: ["aac"], mime: "audio/aac" },
 ];
 
+/** 内嵌封面图（attached_pic）不是真正的视频轨：MP3/FLAC/M4A 带封面时应按纯音频处理。 */
+export function effectiveVideo(facts) {
+  return facts?.video && !facts.video.attached ? facts.video : null;
+}
+export const hasRealVideo = (facts) => !!effectiveVideo(facts);
+
 /** 返回浏览器原生可播时的真实 MIME，否则空串。按 ffprobe 的真实容器名判断，不看扩展名。 */
 export function browserPlayable(facts) {
   if (!facts?.container) return "";
@@ -216,7 +223,7 @@ export function browserPlayable(facts) {
   if (!family) return "";
   // 纯音频容器内嵌的封面图不算视频轨：MP3/FLAC 带封面时应直接走原生播放，
   // 否则会被当成视频走 HLS，而 Chrome 的 MSE 播不了其中的 MP3 音轨（卡在开头）。
-  const video = facts.video && !(facts.video.attached && family.video.length === 0) ? facts.video : null;
+  const video = effectiveVideo(facts);
   if (video && !family.video.includes(video.codec)) return "";
   if (facts.audio && !family.audio.includes(facts.audio.codec)) return "";
   return family.mime;
@@ -243,7 +250,8 @@ export function castPlan(facts, ext, available = ffmpegAvailable()) {
     result.reason = result.needs_transcode ? "container" : "";
     return result;
   }
-  if (facts.video && !SAFE_VIDEO_CODECS.has(facts.video.codec)) { result.needs_transcode = true; result.reason = "video_codec"; return result; }
+  const video = effectiveVideo(facts);
+  if (video && !SAFE_VIDEO_CODECS.has(video.codec)) { result.needs_transcode = true; result.reason = "video_codec"; return result; }
   if (facts.audio && !SAFE_AUDIO_CODECS.has(facts.audio.codec) && facts.audio.codec !== "aac") { result.needs_transcode = true; result.reason = "audio_codec"; return result; }
   if (!FRIENDLY_CONTAINERS.has(String(ext).toLowerCase())) { result.needs_transcode = true; result.reason = "container"; }
   return result;
@@ -413,7 +421,8 @@ export function hardsubStreamArgs(file, facts, start, subtitleFile, container = 
 /** 电视拉流：可 copy 则只换容器，否则 H.264 + AAC；纯音频输出 ADTS/MP3。 */
 export function streamArgs(file, facts, start, ext) {
   const args = commonInput(file, start);
-  if (!facts?.video) {
+  const video = effectiveVideo(facts);
+  if (!video) {
     const codec = facts?.audio?.codec || "";
     if (codec === "mp3") args.push("-c:a", "copy", "-f", "mp3");
     else if (codec === "aac") args.push("-c:a", "copy", "-f", "adts");
@@ -424,7 +433,7 @@ export function streamArgs(file, facts, start, ext) {
     args.push("-f", "mpegts");
   }
   args.push("pipe:1");
-  return { args, mime: facts?.video ? "video/mp2t" : (facts?.audio?.codec === "mp3" ? "audio/mpeg" : "audio/aac"), ext };
+  return { args, mime: video ? "video/mp2t" : (facts?.audio?.codec === "mp3" ? "audio/mpeg" : "audio/aac"), ext };
 }
 
 // 按「关键帧」切片时必须精确知道关键帧时间点。
