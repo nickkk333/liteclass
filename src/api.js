@@ -39,6 +39,14 @@ export function streamUrl(materialId) {
   return `/api/stream/${materialId}?token=${encodeURIComponent(getToken())}`;
 }
 
+/** 从指定秒数开始截取的音频流（MediaSource 续播/拖动进度条用） */
+export function clipUrl(materialId, startSeconds = 0) {
+  return `/api/sequence/clip?id=${materialId}&start=${encodeURIComponent(Number(startSeconds).toFixed(3))}&token=${encodeURIComponent(getToken())}`;
+}
+
+/** 批量取章节精确时长（秒），顺带回写服务端缓存 */
+export const sequenceDurations = (ids) => api(`/sequence/durations?ids=${ids.join(",")}`);
+
 /** 文档 / 网页预览（服务端转成无脚本 HTML 或原样输出） */
 export function previewUrl(materialId) {
   return `/api/preview/${materialId}/page?token=${encodeURIComponent(getToken())}`;

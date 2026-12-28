@@ -8,6 +8,7 @@ import {
   Image as ImageIcon, ExternalLink, Server, MonitorPlay,
 } from "lucide-react";
 import { api, fmtDuration, fmtDateTime, fmtSize, streamUrl, previewUrl, subtitleUrl } from "../api.js";
+import { isRestrictedWebView, mseMimeOf, buildSequenceItems, fetchDurations, createSequenceEngine } from "../sequenceAudio.js";
 import { useAuth } from "../App.jsx";
 import { useToast, Empty, Avatar, Modal, Confirm, Spinner } from "../components/ui.jsx";
 import usePlaybackSource from "../hooks/usePlaybackSource.js";
@@ -99,11 +100,22 @@ export default function CourseDetail() {
   // 「想不想播」和「正在播」分开记：换章节后播放源可能先失败再回退到重封装流，
   // 中途的 pause 事件只是加载失败，不代表用户想停，自动续播的意图必须保留。
   const wantPlayRef = useRef(false);
+  // 手机飞牛 App（Android WebView）强制要求用户手势才能 play()，顺序播放靠 MediaSource
+  // 把连续 MP3 章节追加进同一个 <audio> 来延续播放，这里保存当前引擎与待启动请求。
+  const restrictedWebView = useMemo(() => isRestrictedWebView(), []);
+  const mseRef = useRef(null);
+  const msePendingRef = useRef(null);
+  const modeRef = useRef(mode);
+  useEffect(() => { modeRef.current = mode; }, [mode]);
+  const courseRef = useRef(null);
 
   const current = useMemo(() => course?.materials?.find((m) => m.id === currentId) || null, [course, currentId]);
   const currentIndex = useMemo(() => course?.materials?.findIndex((m) => m.id === currentId) ?? -1, [course, currentId]);
   const mediaMode = mediaModeOf(current);
   const timed = TIMED_MODES.has(mediaMode);
+  // 当前章节能否走 MSE 连续播放（Android WebView 里的 MP3 音频）
+  const mseMime = useMemo(() => (restrictedWebView ? mseMimeOf(current) : ""), [restrictedWebView, current]);
+  const mseActive = !!mseMime;
   const ModeIcon = PLAY_MODES.find(([key]) => key === mode)?.[2] || ListMusic;
   const modeLabel = PLAY_MODES.find(([key]) => key === mode)?.[1] || "顺序播放";
   const fullActive = isFull || fauxFull;
@@ -114,7 +126,7 @@ export default function CourseDetail() {
   const playback = usePlaybackSource({
     mediaRef: audioRef,
     materialId: current?.id,
-    enabled: timed,
+    enabled: timed && !mseActive,
     streamUrl: current ? streamUrl(current.id) : "",
     autoPlayRef: wantPlayRef,
     overrideUrl: castBurnUrl,
@@ -212,11 +224,179 @@ export default function CourseDetail() {
     } : c);
   };
 
+  useEffect(() => { courseRef.current = course; }, [course]);
+
+  // ---- Android WebView 连续播放（MSE）----
+  // 章节的续播位置：太靠前（<5s）或已接近结尾时从头播。
+  const resumePosOf = (m) => {
+    const pos = Number(m?.position) || 0;
+    const dur = Number(m?.duration) || 0;
+    if (pos <= 5) return 0;
+    if (dur > 0 && pos >= dur - 5) return 0;
+    return pos;
+  };
+
+  // 单曲循环 / 播完暂停只在引擎里装当前这一章，顺序播放装连续的所有 MP3 章节。
+  const mseItemsFor = (material, modeValue) => {
+    const seq = buildSequenceItems(courseRef.current?.materials || [], material?.id);
+    if (!seq || !seq.items.length) return null;
+    if (modeValue === "loop" || modeValue === "single") {
+      return { mime: seq.mime, items: [seq.items[0]] };
+    }
+    return seq;
+  };
+
+  const destroyMse = () => {
+    const entry = mseRef.current;
+    mseRef.current = null;
+    if (entry) {
+      try { entry.engine.destroy(); } catch {}
+    }
+  };
+
+  const startMseFor = (material, { autoplay = true, startPos, mode: modeValue = modeRef.current } = {}) => {
+    if (!restrictedWebView || !material) return false;
+    const el = audioRef.current;
+    // 只接管真正的 <audio> 元素：视频模式下 audioRef 指向的是 <video>
+    if (!el || el.tagName !== "AUDIO") return false;
+    const seq = mseItemsFor(material, modeValue);
+    if (!seq || !seq.items.length) return false;
+    destroyMse();
+    const prevMode = modeValue;
+    const items = seq.items.map((it) => ({ ...it }));
+    // 单曲循环总是从本章开头播起，循环点固定在开头
+    const pos = prevMode === "loop"
+      ? 0
+      : startPos != null ? Math.max(0, Number(startPos) || 0) : resumePosOf(material);
+    const entry = { items, mime: seq.mime, baseId: material.id, engine: null };
+
+    const engine = createSequenceEngine({
+      audio: el,
+      items,
+      mime: seq.mime,
+      startIndex: 0,
+      startPos: pos,
+      loop: prevMode === "loop",
+      onPosition: (info) => {
+        if (mseRef.current !== entry) return;
+        setTime(info.local);
+        const dur = info.duration || info.item.duration || 0;
+        if (dur > 0) setDuration(dur);
+        // 回拖或单曲循环回绕后重置上报基准
+        if (info.local + 1 < lastReport.current) lastReport.current = 0;
+        if (dur > 0 && info.local >= dur * 0.95 && lastReport.current < dur) {
+          lastReport.current = dur;
+          report(info.item.id, dur, dur);
+          return;
+        }
+        if (stateRef.current.playing && info.local > lastReport.current + 4) {
+          lastReport.current = info.local;
+          report(info.item.id, info.local, dur);
+        }
+      },
+      onChapter: (info, prev) => {
+        if (mseRef.current !== entry) return;
+        if (prev >= 0 && entry.items[prev]) {
+          const p = entry.items[prev];
+          const pd = Number(p.duration) || 0;
+          if (pd > 0) report(p.id, pd, pd);
+        }
+        lastReport.current = 0;
+        if (!info?.item) return;
+        setCurrentId(info.item.id);
+        setTime(info.local || 0);
+        setDuration(info.duration || info.item.duration || 0);
+      },
+      onEnded: (info) => {
+        if (mseRef.current !== entry) return;
+        setPlaying(false);
+        lastReport.current = 0;
+        const item = info?.item;
+        const dur = info?.duration || item?.duration || 0;
+        if (item && dur > 0) report(item.id, dur, dur);
+        if (prevMode === "loop") return;
+        if (prevMode === "sequence") {
+          const mats = courseRef.current?.materials || [];
+          const idx = mats.findIndex((x) => x.id === item?.id);
+          if (idx >= 0 && idx < mats.length - 1) {
+            // 连续音频到此结束（后面是非 MP3 章节）：切到下一章
+            selectMaterial(mats[idx + 1]);
+            return;
+          }
+        }
+        wantPlayRef.current = false;
+      },
+      onError: (err) => {
+        if (mseRef.current !== entry) return;
+        setPlaying(false);
+        destroyMse();
+        toast(`音频播放失败：${err?.message || "未知错误"}`, "error");
+      },
+      onPlayBlocked: () => {
+        setPlaying(false);
+        toast("自动播放被拦截，请点击播放继续", "error");
+      },
+    });
+    entry.engine = engine;
+    mseRef.current = entry;
+    engine.start({ autoplay });
+    // 预取后续章节精确时长，供时间轴与目录显示（服务端顺带回写缓存）
+    const missing = items.filter((it) => !(it.duration > 0)).map((it) => it.id).slice(0, 48);
+    if (missing.length) {
+      fetchDurations(missing).then((map) => {
+        let changed = false;
+        for (const it of items) {
+          if (!(it.duration > 0) && map[it.id] > 0) { it.duration = map[it.id]; changed = true; }
+        }
+        if (changed && mseRef.current === entry) {
+          const info = engine.getPosition(el.currentTime);
+          if (info) setDuration(info.duration || info.item.duration || 0);
+        }
+      }).catch(() => {});
+    }
+    return true;
+  };
+
+  // 画面渲染完成后如果还有待启动的连续播放请求（例如从视频/文档切到音频），在这里起播。
+  useEffect(() => {
+    const pending = msePendingRef.current;
+    if (!pending) return;
+    if (!mseActive) { msePendingRef.current = null; return; }
+    const el = audioRef.current;
+    if (!el || el.tagName !== "AUDIO") return;
+    if (pending.materialId !== currentId) return;
+    msePendingRef.current = null;
+    startMseFor(current, { autoplay: pending.autoplay, startPos: pending.startPos });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentId, mseActive]);
+
+  // 离开音频章节或卸载页面时释放 MSE 引擎
+  useEffect(() => {
+    if (!mseActive) destroyMse();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mseActive]);
+
+  useEffect(() => () => {
+    msePendingRef.current = null;
+    destroyMse();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   useEffect(() => {
     const timer = setInterval(() => {
       const el = audioRef.current;
       const { currentId, playing } = stateRef.current;
-      if (el && playing && currentId && el.currentTime > lastReport.current + 4) {
+      if (!el || !playing || !currentId) return;
+      const entry = mseRef.current;
+      if (entry && el.tagName === "AUDIO") {
+        const p = entry.engine.getPosition(el.currentTime);
+        if (p && p.local > lastReport.current + 4) {
+          lastReport.current = p.local;
+          report(p.item.id, p.local, p.duration || p.item.duration || 0);
+        }
+        return;
+      }
+      if (el.currentTime > lastReport.current + 4) {
         lastReport.current = el.currentTime;
         report(currentId, el.currentTime, el.duration || 0);
       }
@@ -228,7 +408,14 @@ export default function CourseDetail() {
     const onUnload = () => {
       const el = audioRef.current;
       const { currentId, playing } = stateRef.current;
-      if (el && playing && currentId) report(currentId, el.currentTime, el.duration || 0);
+      if (!el || !playing) return;
+      const entry = mseRef.current;
+      if (entry && el.tagName === "AUDIO") {
+        const p = entry.engine.getPosition(el.currentTime);
+        if (p) report(p.item.id, p.local, p.duration || 0);
+        return;
+      }
+      if (currentId) report(currentId, el.currentTime, el.duration || 0);
     };
     window.addEventListener("pagehide", onUnload);
     return () => { window.removeEventListener("pagehide", onUnload); onUnload(); };
@@ -308,8 +495,18 @@ export default function CourseDetail() {
 
   const selectMaterial = (m) => {
     if (!m) return;
+    // MSE 连续播放中点到当前章节：保持播放不打断
+    if (m.id === currentId && mseRef.current && restrictedWebView && mseMimeOf(m)) return;
     const el = audioRef.current;
-    if (el && currentId && playing) report(currentId, el.currentTime, el.duration || 0);
+    if (el && currentId && playing) {
+      const entry = mseRef.current;
+      if (entry && el.tagName === "AUDIO") {
+        const p = entry.engine.getPosition(el.currentTime);
+        if (p) report(p.item.id, p.local, p.duration || 0);
+      } else {
+        report(currentId, el.currentTime, el.duration || 0);
+      }
+    }
     lastReport.current = 0;
     const nextMode = mediaModeOf(m);
     const isTimed = TIMED_MODES.has(nextMode);
@@ -323,9 +520,20 @@ export default function CourseDetail() {
     setModeMenu(false);
     // 文档、图片、PDF 没有播放进度：打开即记录为已学完
     if (!isTimed) report(m.id, 1, 1);
+
+    if (restrictedWebView && mseMimeOf(m)) {
+      msePendingRef.current = null;
+      if (startMseFor(m, { autoplay: isTimed, startPos: resumePosOf(m) })) return;
+      // 音频元素还没挂载（例如从视频/文档切到音频）：渲染完成后由 effect 启动
+      if (isTimed) msePendingRef.current = { materialId: m.id, startPos: resumePosOf(m), autoplay: true };
+      return;
+    }
+    msePendingRef.current = null;
+    destroyMse();
   };
 
   const onMediaError = () => {
+    if (mseActive) return; // MSE 引擎的错误由 onError 处理
     // HLS 在 Chrome 里可能因分片时间戳问题让 MSE 追加失败：自动退回 MP4 重封装，
     // 只有重封装也不可用时才提示「无法直接播放」。
     if (playback.mode === "hls") { playback.fallback(); return; }
@@ -335,6 +543,7 @@ export default function CourseDetail() {
   const onLoadedMetadata = () => {
     const el = audioRef.current;
     if (!el || !current) return;
+    if (mseActive) return; // 连续播放引擎自己管理时间轴与续播位置
     setDuration(el.duration || current.duration || 0);
     const resume = current.position > 5 && (!el.duration || current.position < el.duration - 5) ? current.position : 0;
     if (resume) el.currentTime = resume;
@@ -347,6 +556,35 @@ export default function CourseDetail() {
   const togglePlay = () => {
     const el = audioRef.current;
     if (!el || !current) return;
+    if (mseActive) {
+      if (el.paused) {
+        wantPlayRef.current = true;
+        const engineEnded = !!(mseRef.current?.engine.isEnded?.());
+        if (!mseRef.current || el.ended || engineEnded) {
+          const startPos = (el.ended || engineEnded) ? 0 : resumePosOf(current);
+          if (!startMseFor(current, { autoplay: true, startPos })) {
+            msePendingRef.current = { materialId: current.id, startPos, autoplay: true };
+          }
+        } else {
+          const p = el.play();
+          if (p && typeof p.catch === "function") {
+            p.catch((e) => {
+              if (e?.name === "AbortError") return;
+              setPlaying(false);
+              toast("自动播放被拦截，请点击播放继续", "error");
+            });
+          }
+        }
+        setPlaying(true);
+      } else {
+        wantPlayRef.current = false;
+        el.pause();
+        setPlaying(false);
+        const info = mseRef.current?.engine.getPosition(el.currentTime);
+        if (info) report(info.item.id, info.local, info.duration || 0);
+      }
+      return;
+    }
     if (el.paused) { wantPlayRef.current = true; el.play().catch(() => {}); setPlaying(true); }
     else { wantPlayRef.current = false; el.pause(); setPlaying(false); if (current) report(current.id, el.currentTime, el.duration || 0); }
   };
@@ -354,11 +592,35 @@ export default function CourseDetail() {
   const seek = (value) => {
     const el = audioRef.current;
     if (!el) return;
-    const target = Number(value);
-    el.currentTime = target;
-    setTime(target);
+    const target = Math.max(0, Number(value) || 0);
     // 拖到最底（与完成判定一致的 95% 以上）立即记为已学完：
     // 暂停状态下拖到末尾浏览器不会派发 ended，不能只等播放结束事件。
+    if (mseActive && current) {
+      setTime(target);
+      const total = Number(duration) || Number(current.duration) || 0;
+      if (total > 0 && target >= total * 0.95 && !current.completed) {
+        report(current.id, total, total);
+      }
+      lastReport.current = target;
+      const entry = mseRef.current;
+      if (entry && el.tagName === "AUDIO") {
+        const info = entry.engine.getPosition(el.currentTime);
+        if (info && info.item.id === current.id) {
+          entry.engine.seek(target);
+          return;
+        }
+        if (info) {
+          startMseFor(current, { autoplay: false, startPos: target });
+          return;
+        }
+        return;
+      }
+      // 引擎还没起播：直接在目标位置加载，等用户点播放再出声
+      startMseFor(current, { autoplay: false, startPos: target });
+      return;
+    }
+    el.currentTime = target;
+    setTime(target);
     const total = Number(el.duration) || Number(duration) || Number(current?.duration) || 0;
     if (current && total > 0 && target >= total * 0.95 && !current.completed) {
       report(current.id, total, total);
@@ -371,13 +633,31 @@ export default function CourseDetail() {
   const applyMode = (value) => {
     const [, label] = PLAY_MODES.find(([key]) => key === value) || PLAY_MODES[0];
     setMode(value);
+    modeRef.current = value;
     setModeMenu(false);
     localStorage.setItem(PLAY_MODE_KEY, value);
-    if (audioRef.current) audioRef.current.loop = false;
     toast(`播放模式：${label}`, "ok");
+    // MSE 连续播放：播放模式决定引擎里装哪些章节（单曲循环/播完暂停只装当前章）
+    const entry = mseRef.current;
+    const el = audioRef.current;
+    if (entry && el && el.tagName === "AUDIO" && restrictedWebView && current && mseMimeOf(current)) {
+      const info = entry.engine.getPosition(el.currentTime);
+      const curMat = info?.item ? (courseRef.current?.materials || []).find((x) => x.id === info.item.id) || current : current;
+      const pos = value === "loop" ? 0 : info ? info.local : time;
+      const wasPlaying = !!info && !el.paused && !el.ended;
+      if (curMat.id !== current.id) {
+        setCurrentId(curMat.id);
+        setTime(pos);
+        setDuration(info?.duration || curMat.duration || 0);
+      }
+      startMseFor(curMat, { autoplay: wasPlaying, startPos: pos, mode: value });
+      setPlaying(wasPlaying);
+      return;
+    }
+    if (el && !entry) el.loop = false;
   };
 
-  // 播放结束：记录完成，并按当前播放模式续播 / 重播 / 停止
+  // 播放结束：记录完成，并按当前播放模式续播 / 重播 / 停止（普通浏览器原生播放路径）
   const handleEnded = (el) => {
     setPlaying(false);
     lastReport.current = 0;
@@ -590,7 +870,7 @@ export default function CourseDetail() {
                     )}
                   </div>
                   : <div className="player-fallback"><Music size={52} /></div>}
-                {playback.preparing ? <div className="subtitle-hint small muted">正在准备可播音源…</div> : null}
+                {playback.preparing && !mseActive ? <div className="subtitle-hint small muted">正在准备可播音源…</div> : null}
                 {playback.error ? <div className="subtitle-hint small">{playback.error}</div> : null}
                 {playback.notice ? <div className="subtitle-hint small muted">{playback.notice}</div> : null}
                 {(mediaFailed || current.has_subtitle) && (
@@ -752,19 +1032,20 @@ export default function CourseDetail() {
 
             {mediaMode === "audio" && current && (
               <audio
-                key={playback.elementKey}
+                key={mseActive ? "mse" : playback.elementKey}
                 ref={audioRef}
-                src={playback.src}
+                src={mseActive ? undefined : playback.src}
                 x-webkit-airplay="allow"
                 onLoadedMetadata={onLoadedMetadata}
-                onTimeUpdate={(e) => setTime(e.target.currentTime)}
+                onTimeUpdate={(e) => { if (!mseActive) setTime(e.target.currentTime); }}
                 onPlay={() => { wantPlayRef.current = true; setPlaying(true); }}
                 onPause={() => {
                   setPlaying(false);
+                  if (mseActive) return; // 连续播放模式的进度由引擎位置上报
                   const el = audioRef.current;
                   if (el) report(current.id, el.currentTime, el.duration || 0);
                 }}
-                onEnded={() => handleEnded(audioRef.current)}
+                onEnded={() => { if (!mseActive) handleEnded(audioRef.current); }}
                 onError={onMediaError}
               >
                 {current.has_subtitle ? (
