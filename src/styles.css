@@ -1441,6 +1441,7 @@ ul { margin: 0; padding: 0; list-style: none; }
   color: #fff; font-size: 12px; z-index: 4;
 }
 .cast-menu-wrap { position: relative; }
+.cast-backdrop { position: fixed; inset: 0; z-index: 59; }
 .cast-menu {
   position: absolute; right: 0; top: 38px; z-index: 60;
   width: min(330px, 86vw); padding: 12px;
@@ -1484,6 +1485,13 @@ ul { margin: 0; padding: 0; list-style: none; }
   .cast-bar { bottom: 66px; padding: 9px; }
   .cast-bar-seek { display: none; }
   .cast-bar-actions .btn { padding: 5px 7px; }
+  /* 小屏上投屏菜单改为底部弹层，避免向右展开时被屏幕左边裁掉 */
+  .cast-backdrop { z-index: 85; }
+  .cast-menu, .cast-menu.up {
+    position: fixed; left: 12px; right: 12px; top: auto; bottom: 12px;
+    width: auto; max-height: 72vh; overflow: auto; z-index: 90;
+  }
+  body:has(.cast-bar) .page-plain, body:has(.cast-bar) .page { padding-bottom: 270px; }
 }
 .sources-panel { padding: 4px 0; }
 .source-list { display: flex; flex-direction: column; gap: 8px; margin: 12px 0; }

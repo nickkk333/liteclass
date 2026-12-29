@@ -124,10 +124,19 @@ export default function CastMenu({ material, mode, mediaRef, onCasted, onCastSou
     setError("");
     try {
       const dur = Number(material.duration) || 0;
-      const pos = Number(material.position) || 0;
-      // 已播完 / 接近结尾的章节从头投屏；中断后再次投屏从当前进度继续。
+      // 同一章节正在投屏（可能在别的入口暂停/播放中）：再次投屏沿用当前投屏进度，避免跳回旧进度。
+      // 否则用浏览器记录的进度继续；已接近结尾的进度（含已播完）从头开始。
       // 投屏模式与浏览器本地播放模式解耦，新投屏一律从顺序播放开始，可在投屏条切换。
-      const startSeconds = pos > 5 && !material.completed && (!dur || pos < dur - 5) ? pos : 0;
+      let startSeconds = 0;
+      const session = await api("/dlna/session").catch(() => null);
+      if (session?.active && Number(session.material_id) === Number(material.id) && session.state !== "ended") {
+        const p = Number(session.position) || 0;
+        const total = Number(session.duration) || dur;
+        startSeconds = p > 5 && (!total || p < total - 5) ? p : 0;
+      } else {
+        const pos = Number(material.position) || 0;
+        startSeconds = pos > 5 && (!dur || pos < dur - 5) ? pos : 0;
+      }
       await api("/dlna/cast", {
         method: "POST",
         body: {
@@ -165,6 +174,8 @@ export default function CastMenu({ material, mode, mediaRef, onCasted, onCastSou
         </button>
       )}
       {open ? (
+        <>
+        <div className="cast-backdrop" onClick={() => setOpen(false)} />
         <div className={`cast-menu card ${compact ? "up" : ""}`}>
           <div className="cast-menu-head">
             <strong>投屏</strong>
@@ -235,6 +246,7 @@ export default function CastMenu({ material, mode, mediaRef, onCasted, onCastSou
             )}
           </div>
         </div>
+        </>
       ) : null}
     </div>
   );

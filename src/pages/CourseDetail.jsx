@@ -627,6 +627,17 @@ export default function CourseDetail() {
     }
   };
 
+  // 开始 DLNA 投屏后停掉浏览器本地播放（避免本机和音箱同时出声；手机 WebView 的 MSE 引擎一并停掉）
+  const pauseLocalForCast = () => {
+    wantPlayRef.current = false;
+    destroyMse();
+    const el = audioRef.current;
+    if (el && !el.paused) {
+      try { el.pause(); } catch {}
+    }
+    setPlaying(false);
+  };
+
   const prev = () => { if (currentIndex > 0) selectMaterial(course.materials[currentIndex - 1]); };
   const next = () => { if (currentIndex < course.materials.length - 1) selectMaterial(course.materials[currentIndex + 1]); };
 
@@ -981,7 +992,7 @@ export default function CourseDetail() {
                       </>
                     )}
                   </div>
-                  <CastMenu material={current} mode={mediaMode} mediaRef={audioRef} onCastSource={applyCastSource} transcode={castTranscode} subtitleTrack={subtitle.selected} compact />
+                  <CastMenu material={current} mode={mediaMode} mediaRef={audioRef} onCastSource={applyCastSource} onCasted={pauseLocalForCast} transcode={castTranscode} subtitleTrack={subtitle.selected} compact />
                   <button
                     className={`icon-btn player-dir-btn ${dirOpen ? "active" : ""}`}
                     onClick={() => setDirOpen((v) => !v)}
