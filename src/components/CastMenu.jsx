@@ -8,7 +8,7 @@ import { useToast } from "./ui.jsx";
  * 1) 系统投屏：AirPlay（Safari / iPhone / iPad）、Chromecast / Miracast 等由浏览器与系统面板提供；
  * 2) 局域网电视：服务端 SSDP 发现 DLNA 设备后直接推送。
  */
-export default function CastMenu({ material, mode, mediaRef, onCasted, onCastSource, transcode = "auto", subtitleTrack = "auto", playMode = "sequence", compact = false }) {
+export default function CastMenu({ material, mode, mediaRef, onCasted, onCastSource, transcode = "auto", subtitleTrack = "auto", compact = false }) {
   const toast = useToast();
   const [open, setOpen] = useState(false);
   const [devices, setDevices] = useState([]);
@@ -123,17 +123,22 @@ export default function CastMenu({ material, mode, mediaRef, onCasted, onCastSou
     setBusy(device.udn);
     setError("");
     try {
+      const dur = Number(material.duration) || 0;
+      const pos = Number(material.position) || 0;
+      // 已播完 / 接近结尾的章节从头投屏；中断后再次投屏从当前进度继续。
+      // 投屏模式与浏览器本地播放模式解耦，新投屏一律从顺序播放开始，可在投屏条切换。
+      const startSeconds = pos > 5 && !material.completed && (!dur || pos < dur - 5) ? pos : 0;
       await api("/dlna/cast", {
         method: "POST",
         body: {
           device: device.udn,
           material_id: material.id,
-          start_seconds: Number(material.position) || 0,
-          duration: Number(material.duration) || 0,
+          start_seconds: startSeconds,
+          duration: dur,
           transcode,
           burn: wantBurn,
           subtitle: subtitleTrack,
-          mode: playMode,
+          mode: "sequence",
         },
       });
       toast(`已投屏到 ${device.name}`);

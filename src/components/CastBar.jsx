@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Ban, Check, ListMusic, PauseCircle, Repeat1, Subtitles } from "lucide-react";
 import { api, fmtDuration, getToken, subtitleTracks } from "../api.js";
 
@@ -19,33 +19,48 @@ export default function CastBar() {
   const [loadingTracks, setLoadingTracks] = useState(false);
   const lastKeyRef = useRef("");
   const draggingRef = useRef(false);
+  const seqRef = useRef(0);
+
+  const applyView = useCallback((view) => {
+    setSession(view);
+    // 拖动进度条期间轮询不能把滑块拽回当前播放位置
+    if (!draggingRef.current) {
+      setSeek((current) => Number(view?.position) || (view?.active ? current || 0 : 0) || 0);
+    }
+    // 章节、完成状态或会话开关变化时通知课程页刷新目录勾选
+    // （投屏播完 / 拖到末尾后服务端会写 progress，但列表不会自己更新）。
+    const key = view?.active
+      ? `${view.course_id}|${view.material_id}|${view.material_completed ? 1 : 0}`
+      : "inactive";
+    if (key !== lastKeyRef.current) {
+      lastKeyRef.current = key;
+      window.dispatchEvent(new CustomEvent("liteclass:cast-session", { detail: view }));
+    }
+  }, []);
 
   useEffect(() => {
-    if (!getToken()) { setSession(null); return undefined; }
     let alive = true;
     let timer = null;
     const poll = async () => {
+      // 未登录时也保持轮询：在登录页登录（SPA 不刷新页面）或登录态过期后重新登录，
+      // 下一轮就能自动接管投屏条，不必手动刷新页面。
+      if (!getToken()) {
+        if (alive && lastKeyRef.current && lastKeyRef.current !== "inactive") applyView({ active: false });
+        return;
+      }
+      const seq = seqRef.current;
       try {
         const view = await api("/dlna/session");
-        if (!alive) return;
-        setSession(view);
-        // 拖动进度条期间轮询不能把滑块拽回当前播放位置
-        if (!draggingRef.current) setSeek((current) => Number(view.position) || current || 0);
-        // 章节、完成状态或会话开关变化时通知课程页刷新目录勾选
-        // （投屏播完 / 拖到末尾后服务端会写 progress，但列表不会自己更新）。
-        const key = view?.active
-          ? `${view.course_id}|${view.material_id}|${view.material_completed ? 1 : 0}`
-          : "inactive";
-        if (key !== lastKeyRef.current) {
-          lastKeyRef.current = key;
-          window.dispatchEvent(new CustomEvent("liteclass:cast-session", { detail: view }));
-        }
-      } catch (e) { if (e.status === 401 && timer) clearInterval(timer); }
+        if (!alive || seq !== seqRef.current) return;
+        applyView(view);
+      } catch {
+        // 401 时 api() 会清掉登录态，继续轮询等待重新登录后恢复
+      }
     };
     poll();
     timer = setInterval(poll, 1500);
     return () => { alive = false; if (timer) clearInterval(timer); };
-  }, []);
+  }, [applyView]);
 
   const materialId = session?.material_id;
 
@@ -80,10 +95,12 @@ export default function CastBar() {
 
   const act = async (action, position = 0, extra = null) => {
     setError("");
+    const seq = ++seqRef.current;
     try {
       const view = await api("/dlna/control", { method: "POST", body: { action, position, ...(extra || {}) } });
-      setSession(view);
-    } catch (e) { setError(e.message); }
+      if (seq !== seqRef.current) return;
+      applyView(view);
+    } catch (e) { if (seq === seqRef.current) setError(e.message); }
   };
 
   const duration = Number(session.duration) || 0;
@@ -108,7 +125,7 @@ export default function CastBar() {
           <div className="cast-bar-title">
             {session.lesson_title}
             {session.state === "paused" ? <span className="tag tiny">已暂停</span> : null}
-            {session.state === "ended" ? <span className="tag tiny">已播完</span> : null}
+            {session.state === "ended" ? <span className="tag tiny">{session.error ? "已断开" : "已播完"}</span> : null}
           </div>
           <div className="muted tiny">
             {session.device} · {fmtDuration(position)}{duration ? ` / ${fmtDuration(duration)}` : ""}
@@ -233,7 +250,7 @@ export default function CastBar() {
           <button type="button" className="btn tiny ghost" onClick={() => act("stop")}>停止</button>
         </div>
       </div>
-      {error ? <div className="hint tiny">{error}</div> : null}
+      {error || session.error ? <div className="hint tiny">{error || session.error}</div> : null}
     </div>
   );
 }

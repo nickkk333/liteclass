@@ -253,8 +253,16 @@ export async function subtitleHandler(req, res) {
 
 const castTokens = new Map();
 export function issueCastToken(materialId, userId) {
+  const nowMs = Date.now();
+  if (castTokens.size > 200) {
+    // 设备重试 / 长时间投屏会不断签发令牌，顺手清理过期与最旧的条目。
+    for (const [key, entry] of castTokens) {
+      if (entry.expires < nowMs) castTokens.delete(key);
+    }
+    while (castTokens.size > 400) castTokens.delete(castTokens.keys().next().value);
+  }
   const token = crypto.randomBytes(12).toString("hex");
-  castTokens.set(token, { materialId, userId, expires: Date.now() + 6 * 3600 * 1000 });
+  castTokens.set(token, { materialId, userId, expires: nowMs + 6 * 3600 * 1000 });
   return token;
 }
 export function validCastToken(token, materialId) {
@@ -329,6 +337,38 @@ async function pushToDevice(device, info, material) {
 
 let session = null;
 let watchdog = null;
+const DEVICE_LOST_MS = 30000;      // 设备持续无响应超过该时长：停止重试并结束会话
+
+/** 设备休眠 / 重启后 UPnP 控制地址（端口）可能变化：强制重新发现并更新会话里的设备。 */
+async function refreshDevice(s) {
+  try {
+    const found = (await devices(true)).find((d) => d.udn === s.udn);
+    if (found) { s.device = found; return found; }
+  } catch {}
+  return null;
+}
+
+/** 会话设备操作：地址失效时重新发现设备后重试一次。 */
+async function soapOnSession(s, action, params = {}) {
+  try { return await soap(s.device, action, params); }
+  catch (e) {
+    if (!(await refreshDevice(s))) throw e;
+    return await soap(s.device, action, params);
+  }
+}
+
+/** 重新推送播放地址；设备地址失效时刷新后重试，会话已被新投屏替换时中止。 */
+async function pushOnSession(s, info, material) {
+  if (session !== s) return false;
+  try { await pushToDevice(s.device, info, material); }
+  catch (e) {
+    if (session !== s) return false;
+    if (!(await refreshDevice(s))) throw e;
+    if (session !== s) return false;
+    await pushToDevice(s.device, info, material);
+  }
+  return true;
+}
 
 function playingElapsed(s, nowMs) {
   const paused = (s.pausedFor || 0) + (s.pausedAt ? (nowMs - s.pausedAt) / 1000 : 0);
@@ -407,6 +447,7 @@ export function sessionView() {
     mode: session.mode || "sequence",
     material_completed: !!progress?.completed,
     reported: session.reported,
+    error: session.error || "",
     next_title: next?.title || "",
     next_material_id: next?.id || null,
     dlna_enabled: dlnaEnabled(),
@@ -418,7 +459,7 @@ async function startNext(s) {
   const { next } = nextPlayable(s.courseId, s.materialId);
   if (!next) {
     s.state = "ended";
-    await soap(s.device, "Stop", { InstanceID: 0 }).catch(() => {});
+    await soapOnSession(s, "Stop", { InstanceID: 0 }).catch(() => {});
     return;
   }
   saveProgress(s, s.duration || estimatePosition(s), true);
@@ -430,7 +471,7 @@ async function startNext(s) {
   } catch {
     info = await castTarget({ baseURL: s.baseURL, material: next, startSeconds: 0, transcode, subtitle: s.subtitle || "auto", userId: s.userId });
   }
-  await pushToDevice(s.device, info, next);
+  if (!(await pushOnSession(s, info, next))) return;
   Object.assign(s, {
     materialId: next.id, title: next.title,
   });
@@ -448,15 +489,16 @@ async function replayCurrent(s) {
   } catch {
     info = await castTarget({ baseURL: s.baseURL, material, startSeconds: 0, transcode, subtitle: s.subtitle || "auto", userId: s.userId });
   }
-  await pushToDevice(s.device, info, material);
+  if (!(await pushOnSession(s, info, material))) return;
   resetPlaybackState(s, info, Number(info.facts?.duration) || Number(material.duration) || s.duration || 0);
 }
 
 /** 播完暂停：停在当前章节末尾，不自动续播。 */
 async function finishPlayback(s) {
-  await soap(s.device, "Stop", { InstanceID: 0 }).catch(() => {});
+  await soapOnSession(s, "Stop", { InstanceID: 0 }).catch(() => {});
   s.resumeAt = null;
   s.interruptedAt = 0;
+  s.error = "";
   s.state = "ended";
 }
 
@@ -478,11 +520,36 @@ async function tick() {
   const s = session;
   if (!s || s.busy || s.state === "ended") return;
   s.busy = true;
+  const epoch = s.epoch || 0;
+  // 控制操作（暂停/播放/换字幕/停止…）或新投屏会递增 epoch，本轮看门狗的旧结果直接丢弃。
+  const stale = () => session !== s || (s.epoch || 0) !== epoch;
   try {
     const nowMs = Date.now();
     let info = null;
-    try { info = await positionInfo(s.device); } catch {}
-    if (session !== s) return;
+    let infoErr = null;
+    try { info = await positionInfo(s.device); }
+    catch (e) {
+      infoErr = e;
+      // 音箱休眠后 UPnP 控制端口可能变化：重新发现设备后再试一次
+      if (!stale() && await refreshDevice(s)) {
+        try { info = await positionInfo(s.device); infoErr = null; }
+        catch (e2) { infoErr = e2; }
+      }
+    }
+    if (stale()) return;
+    if (infoErr) {
+      if (!s.deviceFailAt) {
+        s.deviceFailAt = nowMs;
+        console.error("[dlna] 投屏设备无响应:", infoErr.message);
+      }
+      if (nowMs - s.deviceFailAt > DEVICE_LOST_MS) {
+        s.state = "ended";
+        s.error = "投屏设备连接已断开";
+        console.error("[dlna] 投屏设备持续无响应，已停止会话");
+      }
+      return;
+    }
+    s.deviceFailAt = 0;
 
     const duration = Math.max(0, Number(s.duration) || 0);
     const prevEstimate = estimatePosition(s, nowMs);
@@ -521,6 +588,7 @@ async function tick() {
           return;
         } else if ((st === "STOPPED" || st === "NO_MEDIA_PRESENT" || !st) && nowMs - s.startedAt > 4000) {
           await soap(s.device, "Play", { InstanceID: 0, Speed: 1 }).catch(() => {});
+          if (stale()) return;
           s.startedAt = nowMs;
           return;
         } else return;
@@ -623,7 +691,24 @@ async function tick() {
       (s.duration > 0 && position >= s.duration - 2)
       || (stopped && nowMs - s.startedAt > 5000 && (s.duration <= 0 || nearEnd))
     );
-    if (finished) await handleFinished(s);
+    if (finished) {
+      if (stale()) return;
+      try {
+        await handleFinished(s);
+        s.finishFailAt = 0;
+      } catch (e) {
+        if (stale()) return;
+        if (!s.finishFailAt) {
+          s.finishFailAt = nowMs;
+          console.error("[dlna] 播放结束处理失败:", e.message || e);
+        }
+        if (nowMs - s.finishFailAt > DEVICE_LOST_MS) {
+          s.state = "ended";
+          s.error = "投屏设备无响应，未能继续播放";
+          console.error("[dlna] 播放结束处理持续失败，已停止会话");
+        }
+      }
+    }
   } catch (e) {
     console.error("[dlna] 看门狗:", e.message);
   } finally { if (session === s) s.busy = false; }
@@ -646,7 +731,7 @@ async function pushAt(s, seconds) {
   } catch {
     info = await castTarget({ baseURL: s.baseURL, material, startSeconds: target, transcode, subtitle: s.subtitle || "auto", userId: s.userId });
   }
-  await pushToDevice(s.device, info, material);
+  if (!(await pushOnSession(s, info, material))) return;
   const nowMs = Date.now();
   Object.assign(s, {
     converted: info.converted, burned: !!info.burned, subtitle: info.subtitleChoice,
@@ -658,7 +743,7 @@ async function pushAt(s, seconds) {
     lastAbsPos: target, lastSaved: target,
     resumeAt: null, interruptedAt: 0, lastRestoreAt: nowMs,
     pendingSeek: !info.converted && target > 0 ? target : null, pendingSeekAt: 0, pendingSeekTries: 0,
-    userPaused: false,
+    userPaused: false, error: "", deviceFailAt: 0, finishFailAt: 0,
   });
 }
 
@@ -671,6 +756,7 @@ function resetPlaybackState(s, info, duration) {
     realPosition: 0, realAt: 0, reported: false, lastSaved: 0,
     lastAbsPos: 0, resumeAt: null, interruptedAt: 0, lastRestoreAt: 0,
     pendingSeek: null, pendingSeekAt: 0, pendingSeekTries: 0, userPaused: false,
+    error: "", deviceFailAt: 0, finishFailAt: 0,
   });
 }
 
@@ -681,11 +767,31 @@ export async function startCast({ req, udn, materialId, startSeconds = 0, transc
   if (!["video", "audio"].includes(previewMode(material.file_path || material.title, material.file_type))) {
     throw new Error("该章节没有可投屏的音视频");
   }
-  const device = await lookupDevice(udn);
+  // 已播完或接近结尾的章节从头开始投屏，避免刚推送就触发播完逻辑
+  let start = Math.max(0, Number(startSeconds) || 0);
+  const knownDuration = Number(material.duration) || 0;
+  if (knownDuration > 0 && start >= knownDuration - 5) start = 0;
+  let device = await lookupDevice(udn);
   const info = await castTarget({
-    baseURL: absoluteURL(req), material, startSeconds, transcode, burn, subtitle, userId,
+    baseURL: absoluteURL(req), material, startSeconds: start, transcode, burn, subtitle, userId,
   });
-  await pushToDevice(device, info, material);
+  // 切到另一台设备时，先尽力停掉上一台设备的播放，避免两台设备同时出声
+  const previous = session;
+  if (previous && previous.udn !== device.udn) {
+    await Promise.race([
+      soap(previous.device, "Stop", { InstanceID: 0 }).catch(() => {}),
+      new Promise((resolve) => setTimeout(resolve, 1200)),
+    ]);
+  }
+  try {
+    await pushToDevice(device, info, material);
+  } catch (e) {
+    // 缓存的设备控制地址可能已过期（设备休眠 / 重启换了端口）：强制重新发现后重试一次
+    const fresh = (await devices(true)).find((d) => d.udn === device.udn);
+    if (!fresh) throw e;
+    device = fresh;
+    await pushToDevice(device, info, material);
+  }
   session = {
     udn: device.udn, device, userId, courseId: material.course_id,
     materialId: material.id, title: material.title, baseURL: absoluteURL(req),
@@ -700,7 +806,7 @@ export async function startCast({ req, udn, materialId, startSeconds = 0, transc
     lastSaved: 0, lastAbsPos: info.startSeconds,
     resumeAt: null, interruptedAt: 0, lastRestoreAt: 0, busy: false,
     pendingSeek: !info.converted && info.startSeconds > 0 ? info.startSeconds : null, pendingSeekAt: 0, pendingSeekTries: 0,
-    userPaused: false,
+    userPaused: false, epoch: 0, error: "", deviceFailAt: 0, finishFailAt: 0,
   };
   ensureWatchdog();
   return sessionView();
@@ -709,34 +815,43 @@ export async function startCast({ req, udn, materialId, startSeconds = 0, transc
 export async function control({ req, action, position = 0, subtitle = "auto", mode = "sequence" }) {
   if (!session) throw new Error("当前没有投屏会话");
   const s = session;
-  const device = s.device;
+  // 让可能在途的看门狗旧结果失效，避免它用旧状态覆盖本次操作
+  s.epoch = (s.epoch || 0) + 1;
   if (action === "play") {
-    if (s.state === "ended") await replayCurrent(s);
-    else if (s.resumeAt != null) await pushAt(s, s.resumeAt);
+    if (s.state === "ended") {
+      s.error = "";
+      await replayCurrent(s);
+    } else if (s.resumeAt != null) await pushAt(s, s.resumeAt);
     else if (s.userPaused) {
       // 音箱可能把暂停实现为停止（Play 会从头开始），暂停后继续时从暂停位置重新推送
       const pos = Math.floor(estimatePosition(s));
       s.userPaused = false;
       if (pos > 1) await pushAt(s, pos);
       else {
-        await soap(device, "Play", { InstanceID: 0, Speed: 1 });
+        await soapOnSession(s, "Play", { InstanceID: 0, Speed: 1 });
         markPlaying(s);
       }
     } else {
-      await soap(device, "Play", { InstanceID: 0, Speed: 1 });
+      await soapOnSession(s, "Play", { InstanceID: 0, Speed: 1 });
       markPlaying(s);
     }
   } else if (action === "pause") {
-    await soap(device, "Pause", { InstanceID: 0 });
+    await soapOnSession(s, "Pause", { InstanceID: 0 });
+    const pos = estimatePosition(s);
     markPaused(s, Date.now(), true);
+    saveProgress(s, pos, isCompletePosition(pos, s.duration));
   } else if (action === "mode") {
     s.mode = normalizeCastMode(mode);
   } else if (action === "stop") {
-    const position = s.resumeAt != null ? s.resumeAt : estimatePosition(s);
-    saveProgress(s, position, isCompletePosition(position, s.duration));
-    await soap(device, "Stop", { InstanceID: 0 }).catch(() => {});
+    const pausedAt = s.resumeAt != null ? s.resumeAt : estimatePosition(s);
+    saveProgress(s, pausedAt, isCompletePosition(pausedAt, s.duration));
     session = null;
     if (watchdog) { clearInterval(watchdog); watchdog = null; }
+    // 先清空会话响应前端，停止指令尽力发给设备即可，不让无响应的设备卡住界面
+    await Promise.race([
+      soap(s.device, "Stop", { InstanceID: 0 }).catch(() => {}),
+      new Promise((resolve) => setTimeout(resolve, 1200)),
+    ]);
   } else if (action === "next") {
     await startNext(s);
   } else if (action === "subtitle") {
@@ -749,10 +864,11 @@ export async function control({ req, action, position = 0, subtitle = "auto", mo
         baseURL: absoluteURL(req), material, startSeconds: seconds,
         transcode: s.transcode || "auto", burn: !!s.burned, subtitle, userId: s.userId,
       });
-      await pushToDevice(device, info, material);
+      if (!(await pushOnSession(s, info, material))) return sessionView();
     } catch (e) {
       throw new Error(`切换字幕失败：${e.message || e}`);
     }
+    if (session !== s) return sessionView();
     const nowMs = Date.now();
     Object.assign(s, {
       converted: info.converted, burned: !!info.burned, subtitle: info.subtitleChoice,
@@ -783,7 +899,7 @@ export async function control({ req, action, position = 0, subtitle = "auto", mo
     if (s.converted) {
       const material = get("SELECT * FROM materials WHERE id = ?", s.materialId);
       const info = await castTarget({ baseURL: absoluteURL(req), material, startSeconds: seconds, transcode: "on", burn: !!s.burned, subtitle: s.subtitle || "auto", userId: s.userId });
-      await pushToDevice(device, info, material);
+      if (!(await pushOnSession(s, info, material))) return sessionView();
       const nowMs = Date.now();
       Object.assign(s, {
         streamToken: info.token, startSeconds: seconds, basePosition: seconds,
@@ -794,7 +910,8 @@ export async function control({ req, action, position = 0, subtitle = "auto", mo
         pendingSeek: null, pendingSeekAt: 0, pendingSeekTries: 0,
       });
     } else {
-      await soap(device, "Seek", { InstanceID: 0, Unit: "REL_TIME", Target: formatClock(seconds) });
+      await soapOnSession(s, "Seek", { InstanceID: 0, Unit: "REL_TIME", Target: formatClock(seconds) });
+      if (session !== s) return sessionView();
       const nowMs = Date.now();
       s.startSeconds = seconds;
       s.basePosition = 0;
